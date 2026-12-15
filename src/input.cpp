@@ -641,11 +641,16 @@ namespace input {
     }
 
     auto &touch_port = input->touch_port;
-    platf::touch_port_t abs_port {
-      touch_port.offset_x,
-      touch_port.offset_y,
-      touch_port.env_width,
-      touch_port.env_height
+    // The surface the digitizer is measured against, the same one the touch and pen
+    // paths use. A compositor that binds the device to an output (KWin, Mutter)
+    // addresses it by that output alone, so the output's place in the desktop must
+    // not be added on top; elsewhere device_port is the desktop rect and the offset
+    // belongs to the coordinate.
+    const platf::touch_port_t abs_port {
+      touch_port.device_port.offset_x,
+      touch_port.device_port.offset_y,
+      touch_port.device_port.width,
+      touch_port.device_port.height
     };
 
     platf::abs_mouse(*input->platform_input, abs_port, tpcoords->first, tpcoords->second);
