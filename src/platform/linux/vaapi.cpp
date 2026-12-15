@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <array>
 #include <fcntl.h>
 #include <format>
 #include <sstream>
@@ -493,8 +494,13 @@ namespace va {
       if (statistics_program) {
         gl::ctx.DeleteProgram(statistics_program);
       }
-      if (statistics_buffer) {
-        gl::ctx.DeleteBuffers(1, &statistics_buffer);
+      for (auto &slot: statistics_slots) {
+        if (slot.fence) {
+          gl::ctx.DeleteSync(slot.fence);
+        }
+        if (slot.buffer) {
+          gl::ctx.DeleteBuffers(1, &slot.buffer);
+        }
       }
     }
 
@@ -522,14 +528,15 @@ namespace va {
 
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
 
-      if (statistics_buffer) {
-        hdr10plus.clear();
-        dolby_vision_scene.reset();
+      if (statistics_ready) {
         if (descriptor.sequence) {
           collect_pq_statistics();
-        } else if (collect_dolby_vision) {
+        } else {
           // The blank first picture can be sent before real capture arrives.
-          dolby_vision_scene = video::dolby_vision::scene_t {0, 2081, 819};
+          hdr10plus.clear();
+          if (collect_dolby_vision) {
+            dolby_vision_scene = video::dolby_vision::scene_t {0, 2081, 819};
+          }
         }
       }
       sws.convert(current_target()->buf);
@@ -596,45 +603,116 @@ namespace va {
         return false;
       }
       gl::ctx.DetachShader(statistics_program, shader);
-      gl::ctx.GenBuffers(1, &statistics_buffer);
-      if (statistics_buffer == 0) {
-        BOOST_LOG(warning) << "Couldn't allocate the PQ statistics buffer.";
-        return false;
+      for (auto &slot: statistics_slots) {
+        gl::ctx.GenBuffers(1, &slot.buffer);
+        if (slot.buffer == 0) {
+          BOOST_LOG(warning) << "Couldn't allocate the PQ statistics buffer.";
+          return false;
+        }
       }
+      statistics_ready = true;
       return true;
     }
 
+    /// Queue the statistics pass for this frame and publish the result of the
+    /// previous one. Reading the buffer back in the same call stalls the
+    /// frame on the GPU work we just queued, so the payload lags one frame;
+    /// a frame of tone metadata is not something a display can notice.
     void collect_pq_statistics() {
+      if (!harvest_statistics()) {
+        // Nothing ready yet: keep the payload from the last frame that had
+        // one instead of dropping dynamic metadata for a single frame.
+        return;
+      }
+
+      auto &slot = statistics_slots[statistics_index];
+      if (slot.fence && gl::ctx.ClientWaitSync(slot.fence, 0, 0) == GL_TIMEOUT_EXPIRED) {
+        // Two frames of GPU work are still unfinished; reusing the previous
+        // payload beats blocking the capture thread.
+        return;
+      }
+      if (slot.fence) {
+        gl::ctx.DeleteSync(slot.fence);
+        slot.fence = {};
+      }
+
       video::hdr10plus::pq_statistics_t stats {};
       static_assert(sizeof(stats) == (video::hdr10plus::pq_levels + 3) * sizeof(std::uint32_t));
-      gl::ctx.BindBuffer(GL_SHADER_STORAGE_BUFFER, statistics_buffer);
+      gl::ctx.BindBuffer(GL_SHADER_STORAGE_BUFFER, slot.buffer);
       gl::ctx.BufferData(GL_SHADER_STORAGE_BUFFER, sizeof(stats), &stats, GL_STREAM_READ);
-      gl::ctx.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, statistics_buffer);
+      gl::ctx.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, slot.buffer);
       gl::ctx.UseProgram(statistics_program);
       gl::ctx.BindTexture(GL_TEXTURE_2D, sws.loaded_texture);
-      gl::ctx.DispatchCompute(16, 16, 1);
+
+      // One thread per pixel up to a cap. The shader grid-strides over
+      // whatever is left, so the old fixed 16x16 grid serialized the whole
+      // picture onto 256 threads at any resolution.
+      constexpr GLint max_groups_per_axis {512};
+      const auto groups_x = std::clamp((sws.out_width + 15) / 16, 1, max_groups_per_axis);
+      const auto groups_y = std::clamp((sws.out_height + 15) / 16, 1, max_groups_per_axis);
+      gl::ctx.DispatchCompute(groups_x, groups_y, 1);
+
       gl::ctx.MemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-      gl::ctx.GetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(stats), &stats);
+      slot.fence = gl::ctx.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl::ctx.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
       gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
-      if (gl::ctx.GetError() == GL_NO_ERROR) {
-        const auto pixels = std::uint64_t(width) * height;
-        if (collect_dolby_vision) {
-          dolby_vision_scene = video::dolby_vision::summarize(stats, pixels);
-        } else {
-          hdr10plus = video::hdr10plus::make_profile_a(stats, pixels);
-        }
+      if (gl::ctx.GetError() != GL_NO_ERROR) {
+        BOOST_LOG(warning) << "The PQ statistics pass failed to launch.";
+      }
+      statistics_index = (statistics_index + 1) % statistics_slots.size();
+    }
+
+    /// True when the pending statistics were ready and turned into a payload.
+    bool harvest_statistics() {
+      const auto previous = (statistics_index + statistics_slots.size() - 1) % statistics_slots.size();
+      auto &slot = statistics_slots[previous];
+      if (!slot.fence) {
+        return false;
+      }
+      if (gl::ctx.ClientWaitSync(slot.fence, 0, 0) == GL_TIMEOUT_EXPIRED) {
+        return false;
+      }
+      gl::ctx.DeleteSync(slot.fence);
+      slot.fence = {};
+
+      video::hdr10plus::pq_statistics_t stats {};
+      gl::ctx.BindBuffer(GL_SHADER_STORAGE_BUFFER, slot.buffer);
+      gl::ctx.GetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(stats), &stats);
+      gl::ctx.BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+      const auto pixels = std::uint64_t(width) * height;
+      if (collect_dolby_vision) {
+        dolby_vision_scene = video::dolby_vision::summarize(stats, pixels);
+      } else {
+        hdr10plus = video::hdr10plus::make_profile_a(stats, pixels);
       }
       if (hdr10plus.empty() && !dolby_vision_scene) {
-        BOOST_LOG(warning) << "PQ frame statistics failed; streaming the HDR10 base layer.";
-        gl::ctx.DeleteBuffers(1, &statistics_buffer);
-        statistics_buffer = 0;
+        // A single empty result is normal (a black frame, an oversized
+        // picture); only a run of them means the pass is broken for this
+        // stream. Disabling it after one failure used to be permanent.
+        if (++statistics_failures == statistics_failure_limit) {
+          BOOST_LOG(warning) << "PQ frame statistics keep failing; streaming the HDR10 base layer.";
+        }
+        return false;
       }
+      statistics_failures = 0;
+      return true;
     }
 
     bool collect_dolby_vision {false};
+    bool statistics_ready {false};
     GLuint statistics_program {};
-    GLuint statistics_buffer {};
+
+    /// Ping-pong so a frame never reads back a buffer it just wrote.
+    struct statistics_slot_t {
+      GLuint buffer {};
+      GLsync fence {};
+    };
+
+    static constexpr std::size_t statistics_failure_limit {30};
+    std::array<statistics_slot_t, 2> statistics_slots {};
+    std::size_t statistics_index {0};
+    std::size_t statistics_failures {0};
     std::uint64_t sequence;
     egl::rgb_t rgb;
 

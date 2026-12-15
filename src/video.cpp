@@ -1812,20 +1812,27 @@ namespace video {
         if (match != pending.end()) {
           const auto size = static_cast<std::size_t>(av_packet->size);
           const bool dolby = match->dolby_scene.has_value();
-          std::optional<std::vector<std::uint8_t>> access_unit;
+          std::optional<hdr10plus::splice_t> splice;
           if (dolby) {
-            access_unit = dolby_vision::insert_hevc(
+            splice = dolby_vision::splice_hevc(
               {av_packet->data, size}, *match->dolby_scene, session.dolby_mastering, av_packet->flags & AV_PKT_FLAG_KEY
             );
           } else if (ctx->codec_id == AV_CODEC_ID_AV1) {
-            access_unit = hdr10plus::insert_av1({av_packet->data, size}, match->hdr10plus);
+            splice = hdr10plus::splice_av1({av_packet->data, size}, match->hdr10plus);
           } else {
-            access_unit = hdr10plus::insert_hevc({av_packet->data, size}, match->hdr10plus);
+            splice = hdr10plus::splice_hevc({av_packet->data, size}, match->hdr10plus);
           }
           pending.erase(match);
-          if (access_unit && access_unit->size() <= std::numeric_limits<int>::max() &&
-              av_grow_packet(av_packet, static_cast<int>(access_unit->size() - size)) == 0) {
-            std::ranges::copy(*access_unit, av_packet->data);
+          // Splice in place: growing the packet and shifting the tail costs
+          // one copy, where rebuilding the access unit cost three.
+          if (splice && splice->offset <= size &&
+              size + splice->payload.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+              av_grow_packet(av_packet, static_cast<int>(splice->payload.size())) == 0) {
+            const auto grew = static_cast<std::size_t>(splice->payload.size());
+            if (splice->offset < size) {
+              memmove(av_packet->data + splice->offset + grew, av_packet->data + splice->offset, size - splice->offset);
+            }
+            memcpy(av_packet->data + splice->offset, splice->payload.data(), grew);
             if (!session.dynamic_hdr_metadata_sent) {
               if (dolby) {
                 BOOST_LOG(info) << "Streaming HEVC Dolby Vision Profile 8.1 with Game content metadata.";
