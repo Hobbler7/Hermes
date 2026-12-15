@@ -522,6 +522,7 @@ namespace video {
       sps = std::move(other.sps);
       vps = std::move(other.vps);
       dynamic_hdr_metadata_pending = std::move(other.dynamic_hdr_metadata_pending);
+      frame_timestamps_pending = std::move(other.frame_timestamps_pending);
       dynamic_hdr_metadata_sent = other.dynamic_hdr_metadata_sent;
       dolby_mastering = other.dolby_mastering;
 
@@ -594,6 +595,10 @@ namespace video {
       std::optional<dolby_vision::scene_t> dolby_scene;
     };
     std::deque<dynamic_hdr_metadata_t> dynamic_hdr_metadata_pending;
+    /// Capture times of frames still inside the encoder, keyed by their pts.
+    /// A deeper async pipeline returns a packet for an earlier frame than the
+    /// one just submitted, so the packet's pts selects which capture to report.
+    std::deque<std::pair<int64_t, std::chrono::steady_clock::time_point>> frame_timestamps_pending;
     bool dynamic_hdr_metadata_sent {false};
     dolby_vision::mastering_t dolby_mastering;
 
@@ -881,7 +886,7 @@ namespace video {
     {
       // Common options
       {
-        {"async_depth"s, 1},
+        {"async_depth"s, &config::video.vaapi.async_depth},
         {"idr_interval"s, std::numeric_limits<int>::max()},
       },
       {},  // SDR-specific options
@@ -894,7 +899,7 @@ namespace video {
     {
       // Common options
       {
-        {"async_depth"s, 1},
+        {"async_depth"s, &config::video.vaapi.async_depth},
         {"sei"s, 0},
         {"idr_interval"s, std::numeric_limits<int>::max()},
       },
@@ -908,7 +913,7 @@ namespace video {
     {
       // Common options
       {
-        {"async_depth"s, 1},
+        {"async_depth"s, &config::video.vaapi.async_depth},
         {"sei"s, 0},
         {"idr_interval"s, std::numeric_limits<int>::max()},
       },
@@ -1744,6 +1749,16 @@ namespace video {
     }
     session.frame_submitted = true;
 
+    if (frame_timestamp) {
+      // Remember when this frame was captured until its packet comes back;
+      // with async_depth > 1 that is a later call than this one.
+      constexpr std::size_t max_pending = 64;
+      if (session.frame_timestamps_pending.size() == max_pending) {
+        session.frame_timestamps_pending.pop_front();
+      }
+      session.frame_timestamps_pending.emplace_back(frame_nr, *frame_timestamp);
+    }
+
     if (ctx->color_trc == AVCOL_TRC_SMPTE2084 &&
         (!session.device->hdr10plus.empty() || session.device->dolby_vision_scene)) {
       // Delayed packets must use the statistics of their original input frame.
@@ -1861,8 +1876,14 @@ namespace video {
         );
       }
 
-      if (av_packet && av_packet->pts == frame_nr) {
-        packet->frame_timestamp = frame_timestamp;
+      if (av_packet) {
+        // Match the packet to the frame it was made from, not the one just
+        // submitted: a deep pipeline holds frames inside the encoder.
+        const auto captured = std::ranges::find(session.frame_timestamps_pending, av_packet->pts, &std::pair<int64_t, std::chrono::steady_clock::time_point>::first);
+        if (captured != session.frame_timestamps_pending.end()) {
+          packet->frame_timestamp = captured->second;
+          session.frame_timestamps_pending.erase(captured);
+        }
       }
 
       if (session.intra_refresh_frames > 0) {
@@ -2270,7 +2291,10 @@ namespace video {
           ctx->hw_frames_ctx = av_buffer_ref(frame_ref.get());
         }
 
-        ctx->slices = config.slicesPerFrame;
+        // A hardware encoder keeps one encode job per slice, so a single-slice
+        // request leaves the media engine mostly idle at 4K. The client value is
+        // used as-is unless the user raises this floor.
+        ctx->slices = std::max(config.slicesPerFrame, config::video.vaapi.min_slices);
       } else /* software */ {
         ctx->pix_fmt = sw_fmt;
 

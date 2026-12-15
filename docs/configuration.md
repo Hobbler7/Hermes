@@ -3580,6 +3580,68 @@ nothing changes.
   </tbody>
 </table>
 
+### vaapi_async_depth
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>
+
+How many encode jobs the VA-API encoder may keep in flight (the FFmpeg <code>async_depth</code> option).
+Hermes reserves one extra decode-target surface per job in flight, so the GPU color conversion of the next
+frame no longer waits for the encoder to release the surface of the previous one. At 4K this is what lets
+the media engine overlap work instead of stalling once per frame.
+
+Raising it adds up to that many frames of end-to-end latency, so lower it if input lag matters more than
+throughput.
+
+:::note
+
+Only applies when using the VA-API [encoder](#encoder).
+
+:::
+
+    </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`2`</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`vaapi_async_depth = 4`</td>
+    </tr>
+  </tbody>
+</table>
+
+### vaapi_min_slices
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>
+
+Floor for the slice count handed to a hardware encoder. Clients request the fewest slices per frame because
+that is the most bit-efficient encode, but a single slice at 4K leaves the media engine with nothing to
+parallelize. Set this to the number of slices you are willing to trade bitrate for, and Hermes uses
+<code>max(slices_per_frame, vaapi_min_slices)</code> for hardware encoders. The VA-API driver's own maximum
+still wins, so a value above what the hardware supports is clamped.
+
+    </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`0` (use the client's request as-is)</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`vaapi_min_slices = 4`</td>
+    </tr>
+  </tbody>
+</table>
+
 ## Software Encoder
 
 ### sw_preset

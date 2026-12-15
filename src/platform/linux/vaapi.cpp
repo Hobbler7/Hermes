@@ -322,19 +322,78 @@ namespace va {
     }
 
     int set_frame(AVFrame *frame, AVBufferRef *hw_frames_ctx_buf) override {
-      this->hwframe.reset(frame);
-      this->frame = frame;
+      auto hw_frames_ctx = (AVHWFramesContext *) hw_frames_ctx_buf->data;
+      auto frame_width = frame->width;
+      auto frame_height = frame->height;
 
-      if (!frame->buf[0]) {
-        if (av_hwframe_get_buffer(hw_frames_ctx_buf, frame, 0)) {
+      // Keep a target surface for every encode job that can be in flight, plus
+      // the one being rendered into. Sharing a single surface makes the color
+      // conversion of the next frame wait for the encoder to release it.
+      auto target_count = std::max(1, config::video.vaapi.async_depth) + 1;
+
+      targets.clear();
+      targets.reserve((std::size_t) target_count);
+
+      for (int x = 0; x < target_count; ++x) {
+        // The caller hands over ownership of the first frame only.
+        frame_t target {x == 0 ? frame : av_frame_alloc()};
+        if (!target) {
+          BOOST_LOG(error) << "Couldn't allocate hwframe for VAAPI"sv;
+          return -1;
+        }
+
+        if (!target->buf[0] && av_hwframe_get_buffer(hw_frames_ctx_buf, target.get(), 0)) {
           BOOST_LOG(error) << "Couldn't get hwframe for VAAPI"sv;
           return -1;
         }
+
+        auto nv12_opt = import_target(target.get());
+        if (!nv12_opt) {
+          return -1;
+        }
+
+        targets.push_back(va_target_t {std::move(target), std::move(*nv12_opt)});
       }
 
+      auto sws_opt = egl::sws_t::make(width, height, frame_width, frame_height, hw_frames_ctx->sw_format);
+      if (!sws_opt) {
+        return -1;
+      }
+
+      this->sws = std::move(*sws_opt);
+      this->target_index = 0;
+      this->frame = targets[0].frame.get();
+
+      return 0;
+    }
+
+    // Move to the next target surface and make it the frame that gets encoded.
+    void next_target() {
+      if (targets.size() > 1) {
+        auto &previous = *targets[target_index].frame;
+        target_index = (target_index + 1) % targets.size();
+        auto &next = *targets[target_index].frame;
+
+        // IDR/normal requests are made against the frame we last encoded, so the
+        // pending picture-type request travels along with the rotation.
+        next.pict_type = previous.pict_type;
+        if (previous.flags & AV_FRAME_FLAG_KEY) {
+          next.flags |= AV_FRAME_FLAG_KEY;
+        } else {
+          next.flags &= ~AV_FRAME_FLAG_KEY;
+        }
+
+        this->frame = &next;
+      }
+    }
+
+    egl::nv12_img_t *current_target() {
+      return targets[target_index].nv12.operator->();
+    }
+
+    std::optional<egl::nv12_t> import_target(AVFrame *frame) {
       va::DRMPRIMESurfaceDescriptor prime;
       va::VASurfaceID surface = (std::uintptr_t) frame->data[3];
-      auto hw_frames_ctx = (AVHWFramesContext *) hw_frames_ctx_buf->data;
 
       auto status = vaExportSurfaceHandle(
         this->va_display,
@@ -346,7 +405,7 @@ namespace va {
       if (status) {
         BOOST_LOG(error) << "Couldn't export va surface handle: ["sv << (int) surface << "]: "sv << vaErrorStr(status);
 
-        return -1;
+        return std::nullopt;
       }
 
       // Keep track of file descriptors
@@ -357,7 +416,7 @@ namespace va {
 
       if (prime.num_layers != 2) {
         BOOST_LOG(error) << "Invalid layer count for VA surface: expected 2, got "sv << prime.num_layers;
-        return -1;
+        return std::nullopt;
       }
 
       egl::surface_descriptor_t sds[2] = {};
@@ -384,18 +443,10 @@ namespace va {
 
       auto nv12_opt = egl::import_target(display.get(), std::move(fds), sds[0], sds[1]);
       if (!nv12_opt) {
-        return -1;
+        return std::nullopt;
       }
 
-      auto sws_opt = egl::sws_t::make(width, height, frame->width, frame->height, hw_frames_ctx->sw_format);
-      if (!sws_opt) {
-        return -1;
-      }
-
-      this->sws = std::move(*sws_opt);
-      this->nv12 = std::move(*nv12_opt);
-
-      return 0;
+      return std::move(*nv12_opt);
     }
 
     void apply_colorspace() override {
@@ -409,12 +460,17 @@ namespace va {
     egl::display_t display;
     egl::ctx_t ctx;
 
+    struct va_target_t {
+      frame_t frame;
+      egl::nv12_t nv12;
+    };
+
     // This must be destroyed before display_t to ensure the GPU
     // driver is still loaded when vaDestroySurfaces() is called.
-    frame_t hwframe;
+    std::vector<va_target_t> targets;
+    std::size_t target_index {0};
 
     egl::sws_t sws;
-    egl::nv12_t nv12;
 
     int width, height;
   };
@@ -422,9 +478,11 @@ namespace va {
   class va_ram_t: public va_t {
   public:
     int convert(platf::img_t &img) override {
+      next_target();
+
       sws.load_ram(img);
 
-      sws.convert(nv12->buf);
+      sws.convert(current_target()->buf);
       return 0;
     }
   };
@@ -442,6 +500,8 @@ namespace va {
 
     int convert(platf::img_t &img) override {
       auto &descriptor = (egl::img_descriptor_t &) img;
+
+      next_target();
 
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
@@ -472,7 +532,7 @@ namespace va {
           dolby_vision_scene = video::dolby_vision::scene_t {0, 2081, 819};
         }
       }
-      sws.convert(nv12->buf);
+      sws.convert(current_target()->buf);
       return 0;
     }
 

@@ -197,6 +197,8 @@ namespace config {
       false,  // strict_rc_buffer
       -1,  // quality
       true,  // intra_refresh
+      2,  // async_depth
+      0,  // min_slices
     },  // vaapi
 
     {},  // capture
@@ -920,6 +922,8 @@ namespace config {
     bool_f(vars, "vaapi_strict_rc_buffer", video.vaapi.strict_rc_buffer);
     int_between_f(vars, "vaapi_quality", video.vaapi.quality, {-1, 8});
     bool_f(vars, "vaapi_intra_refresh", video.vaapi.intra_refresh);
+    int_between_f(vars, "vaapi_async_depth", video.vaapi.async_depth, {1, 8});
+    int_between_f(vars, "vaapi_min_slices", video.vaapi.min_slices, {0, 16});
 
     string_f(vars, "capture", video.capture);
     string_f(vars, "encoder", video.encoder);

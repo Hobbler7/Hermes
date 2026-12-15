@@ -56,6 +56,8 @@ namespace config {
       bool strict_rc_buffer;
       int quality;  // ffmpeg VAAPI quality option, -1 = leave codec default.
       bool intra_refresh;  // rolling intra refresh, so a lost frame heals without a key frame
+      int async_depth;  // hardware encode jobs in flight; >1 overlaps the color conversion with the encode
+      int min_slices;  // floor for the hardware slice count; 0 = use the client's slicesPerFrame as-is
     } vaapi;
 
     std::string capture;
