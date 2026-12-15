@@ -3034,6 +3034,14 @@ Hermes derives metadata from each captured picture and records the first HDR10+ 
 Hestia records the request and receipt of dynamic metadata in the stream report. An eligible HDR10
 stream can still play when this experimental path is unavailable. The statistics readback can add latency.
 
+### hevc_hdr_debug_statistics
+
+Set `hevc_hdr_debug_statistics = enabled` to run the per-frame PQ statistics pass on an ordinary
+HDR10 stream, even when no client asked for HDR10+ or Dolby Vision. It exists only to verify that
+the statistics path initializes and keeps up on a given GPU. Nothing is written to the bitstream and
+nothing is advertised to the client, so the stream stays plain HDR10. The default is `disabled`;
+leave it off in normal use.
+
 ### hevc_dolby_vision
 
 Enable **Dolby Vision Game streaming (experimental)** in Advanced and

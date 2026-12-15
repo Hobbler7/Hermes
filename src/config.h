@@ -32,6 +32,9 @@ namespace config {
     int av1_mode;
     bool hevc_dolby_vision;  // Experimental Profile 8.1 with Hermes-KMS and VAAPI.
     bool hevc_hdr10plus;  // HDR10+ with Linux Hermes-KMS and VAAPI. Retain the saved config key.
+    // Debug only: run the per-frame PQ statistics pass on a plain HDR10 stream even when
+    // no client negotiated dynamic metadata. Nothing is injected into the bitstream.
+    bool hevc_hdr_debug_statistics;
 
     int min_threads;  // Minimum number of threads/slices for CPU encoding
     int default_scale_factor;  // Host-side default resolution scale factor in percent; 100 = unchanged.

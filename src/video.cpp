@@ -524,6 +524,7 @@ namespace video {
       dynamic_hdr_metadata_pending = std::move(other.dynamic_hdr_metadata_pending);
       frame_timestamps_pending = std::move(other.frame_timestamps_pending);
       dynamic_hdr_metadata_sent = other.dynamic_hdr_metadata_sent;
+      dynamic_hdr_metadata_inject = other.dynamic_hdr_metadata_inject;
       dolby_mastering = other.dolby_mastering;
 
       inject = other.inject;
@@ -600,6 +601,9 @@ namespace video {
     /// one just submitted, so the packet's pts selects which capture to report.
     std::deque<std::pair<int64_t, std::chrono::steady_clock::time_point>> frame_timestamps_pending;
     bool dynamic_hdr_metadata_sent {false};
+    /// False when the statistics pass was started for debugging only: the numbers are
+    /// collected and logged, but no SEI/OBU is added to a stream the client did not ask for.
+    bool dynamic_hdr_metadata_inject {true};
     dolby_vision::mastering_t dolby_mastering;
 
     cbs::nal_t sps;
@@ -1761,12 +1765,22 @@ namespace video {
 
     if (ctx->color_trc == AVCOL_TRC_SMPTE2084 &&
         (!session.device->hdr10plus.empty() || session.device->dolby_vision_scene)) {
-      // Delayed packets must use the statistics of their original input frame.
-      constexpr std::size_t max_pending = 64;
-      if (session.dynamic_hdr_metadata_pending.size() == max_pending) {
-        session.dynamic_hdr_metadata_pending.pop_front();
+      if (!session.dynamic_hdr_metadata_inject) {
+        // Debug mode: the pass ran, so report that it works instead of queueing
+        // metadata for a client that never negotiated it.
+        if (!session.dynamic_hdr_metadata_sent) {
+          BOOST_LOG(info) << "HDR debug statistics collected " << session.device->hdr10plus.size()
+                          << " bytes of per-frame metadata; nothing is injected into the stream.";
+          session.dynamic_hdr_metadata_sent = true;
+        }
+      } else {
+        // Delayed packets must use the statistics of their original input frame.
+        constexpr std::size_t max_pending = 64;
+        if (session.dynamic_hdr_metadata_pending.size() == max_pending) {
+          session.dynamic_hdr_metadata_pending.pop_front();
+        }
+        session.dynamic_hdr_metadata_pending.push_back({frame_nr, session.device->hdr10plus, session.device->dolby_vision_scene});
       }
-      session.dynamic_hdr_metadata_pending.push_back({frame_nr, session.device->hdr10plus, session.device->dolby_vision_scene});
     }
 
     size_t packet_bytes = 0;
@@ -2541,7 +2555,12 @@ namespace video {
     encode_device_final->apply_colorspace();
     const bool hevc_dynamic_hdr = ctx->codec_id == AV_CODEC_ID_HEVC && (config.hevc_hdr10plus || config.hevc_dolby_vision);
     const bool av1_dynamic_hdr = ctx->codec_id == AV_CODEC_ID_AV1 && config.av1_hdr10plus;
-    if (!config.encoder_probe && (hevc_dynamic_hdr || av1_dynamic_hdr)) {
+    // Debug switch: exercise the per-frame statistics pass on a plain HDR10 stream so it
+    // can be validated without a client that negotiated HDR10+ or Dolby Vision.
+    const bool hdr_debug_statistics = config::video.hevc_hdr_debug_statistics && ctx->codec_id == AV_CODEC_ID_HEVC &&
+                                      !hevc_dynamic_hdr && colorspace_is_hdr(colorspace) && !config.encoder_probe;
+    bool debug_hdr_statistics {false};
+    if (!config.encoder_probe && (hevc_dynamic_hdr || av1_dynamic_hdr || hdr_debug_statistics)) {
       // VA-API serializes the AV1 mastering display OBU from this frame's side data.
       std::string_view fallback_reason;
       if (!colorspace_is_hdr(colorspace)) {
@@ -2559,6 +2578,9 @@ namespace video {
 
       if (!fallback_reason.empty()) {
         BOOST_LOG(info) << "Dynamic HDR metadata is unavailable (" << fallback_reason << "). Streaming the base video mode.";
+      } else if (hdr_debug_statistics) {
+        BOOST_LOG(info) << "hevc_hdr_debug_statistics is on: collecting PQ statistics without injecting metadata.";
+        debug_hdr_statistics = true;
       }
     }
 
@@ -2588,6 +2610,7 @@ namespace video {
     );
     session->intra_refresh_frames = static_cast<int>(intra_refresh_frames);
     session->dolby_mastering = dolby_mastering;
+    session->dynamic_hdr_metadata_inject = !debug_hdr_statistics;
 
     return session;
   }
