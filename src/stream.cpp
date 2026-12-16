@@ -1897,16 +1897,16 @@ namespace stream {
 
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
 
-    // Most recent genuine capture time seen on this stream. Re-encoded frames
-    // (static-screen re-encodes, forced IDRs with no new image) carry no capture
-    // timestamp of their own. Reporting them as 0 latency makes the client's
-    // host-latency average silently drop exactly the frames a stalled client is
-    // waiting on — the client skips frames whose latency reads 0 — so the metric
-    // looked best-case precisely during a stall. Remembering the last real capture
-    // lets those frames report the true age of the content they carry instead.
-    // NOTE: on a long-static screen this age grows until the 0.1 ms field saturates
-    // (~6.55 s); that is the honest content age, not a pipeline backlog.
-    std::optional<std::chrono::steady_clock::time_point> last_capture_timestamp;
+    // Pipeline latency last measured on a genuine capture, in 0.1 ms wire units.
+    // Re-encoded frames (static-screen re-encodes, forced IDRs with no new image)
+    // carry no capture timestamp of their own. Reporting them as 0 latency makes
+    // the client's host-latency average silently drop exactly the frames a stalled
+    // client is waiting on — the client skips frames whose latency reads 0 — so
+    // they repeat the last measured pipeline latency instead: a stable figure that
+    // keeps the average honest. Reporting the age of their content instead (the
+    // earlier approach) grew until the 0.1 ms field saturated at ~6.55 s on a
+    // long-static screen, reading as a pipeline backlog that was not there.
+    std::optional<std::uint16_t> last_pipeline_latency;
 
     // Frames are split into FEC blocks of roughly the same size, so the scratch
     // buffers and the Reed-Solomon codecs below are reused from one frame to the
@@ -1994,23 +1994,24 @@ namespace stream {
         return (uint16_t) std::clamp<decltype(duration_us)>((duration_us + 50) / 100, 0, std::numeric_limits<uint16_t>::max());
       };
 
-      // Latency is how old the frame's content is when it goes on the wire. A normal
-      // frame carries its own capture time; a re-encoded frame falls back to the last
-      // genuine capture (last_capture_timestamp) so it reports real content age rather
-      // than 0. Only a re-encode seen before any capture was ever stamped reports 0.
-      // This reads packet->frame_timestamp but never writes it, so the RTP-timestamp
-      // synthesis below (which keys off it being null for duplicates) is unaffected.
-      std::optional<std::chrono::steady_clock::time_point> latency_origin = packet->frame_timestamp;
-      if (latency_origin) {
-        last_capture_timestamp = latency_origin;
-      } else {
-        latency_origin = last_capture_timestamp;
-      }
-
-      if (latency_origin) {
-        uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - *latency_origin);
+      // A genuine frame reports how old its content is when it goes on the wire,
+      // which during active streaming is the capture-to-wire pipeline latency.
+      // A re-encode has no capture of its own, so it repeats the last measured
+      // pipeline latency rather than reporting 0 (which the client's average
+      // silently drops) or a content age that climbs to field saturation on a
+      // static screen. Only a re-encode seen before any capture was ever stamped
+      // reports 0. This reads packet->frame_timestamp but never writes it, so the
+      // RTP-timestamp synthesis below (which keys off it being null for
+      // duplicates) is unaffected.
+      if (packet->frame_timestamp) {
+        const uint16_t latency =
+            duration_to_latency(std::chrono::steady_clock::now() - *packet->frame_timestamp);
         frame_header.frame_processing_latency = latency;
+        last_pipeline_latency = latency;
         frame_processing_latency_logger.collect_and_log(latency / 10.);
+      } else if (last_pipeline_latency) {
+        frame_header.frame_processing_latency = *last_pipeline_latency;
+        frame_processing_latency_logger.collect_and_log(*last_pipeline_latency / 10.);
       } else {
         frame_header.frame_processing_latency = 0;
       }
