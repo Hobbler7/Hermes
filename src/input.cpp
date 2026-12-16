@@ -263,7 +263,16 @@ namespace input {
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;
     platf::feedback_queue_t feedback_queue;
 
-    std::list<std::vector<uint8_t>> input_queue;
+    // An input packet awaiting the task-pool worker, with the moment it was
+    // enqueued. The drain (passthrough_next_message) uses enqueued_at to measure
+    // how long input actually waited before reaching the OS — the host-side half
+    // of input latency (chain-audit P8/H9), which previously had no measurement.
+    struct queued_input_t {
+      std::vector<uint8_t> data;
+      std::chrono::steady_clock::time_point enqueued_at;
+    };
+
+    std::list<queued_input_t> input_queue;
     std::mutex input_queue_lock;
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
@@ -1714,6 +1723,13 @@ namespace input {
    * @param input The input context pointer.
    */
   void passthrough_next_message(std::shared_ptr<input_t> input) {
+    // Host-side input queue age (chain-audit P8/H9): how long an input packet
+    // actually waited in input_queue before being drained and handed to the OS.
+    // task_pool is a single-threaded pool, so this drain always runs on one
+    // thread and a function-local logger needs no synchronization.
+    static logging::min_max_avg_periodic_logger<double> input_queue_age_logger(
+      debug, "Input queue age", "ms");
+
     // 'entry' backs the 'payload' pointer, so they must remain in scope together
     std::vector<uint8_t> entry;
     PNV_INPUT_HEADER payload;
@@ -1729,16 +1745,22 @@ namespace input {
         return;
       }
 
-      // Pop off the first entry, which we will send
-      entry = input->input_queue.front();
+      // Pop off the first entry, which we will send, and record how long it
+      // waited (P8/H9). The sent entry's age is the one that matters; entries
+      // batched away below are collapsed into it.
+      const auto drained_at = std::chrono::steady_clock::now();
+      auto &front_entry = input->input_queue.front();
+      entry = std::move(front_entry.data);
       payload = (PNV_INPUT_HEADER) entry.data();
+      input_queue_age_logger.collect_and_log(
+        std::chrono::duration<double, std::milli>(drained_at - front_entry.enqueued_at).count());
       input->input_queue.pop_front();
 
       // Try to batch with remaining items on the queue
       auto i = input->input_queue.begin();
       while (i != input->input_queue.end()) {
         auto batchable_entry = *i;
-        auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data();
+        auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data.data();
 
         auto batch_result = batch(payload, batchable_payload);
         if (batch_result == batch_result_e::terminate_batch) {
@@ -1952,7 +1974,8 @@ namespace input {
 
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      input->input_queue.push_back(std::move(input_data));
+      input->input_queue.push_back(input_t::queued_input_t {
+        std::move(input_data), std::chrono::steady_clock::now()});
     }
     task_pool.push(passthrough_next_message, input);
   }

@@ -108,6 +108,8 @@ namespace stream {
       int format, width, height, fps;
       std::int64_t rtt_ms, rtt_variation_ms;  ///< Negative until ENet has a reading.
       std::uint64_t frames_sent, reported_lost_frames, reported_blocks;
+      /// Video datagrams the socket refused to send (host-side transmit failure).
+      std::uint64_t packets_refused;
       bool recent_loss;
     };
 

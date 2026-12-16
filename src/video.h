@@ -81,6 +81,12 @@ namespace video {
     bool hevc_dolby_vision {false};
     // Peak HDR luminance reported by the client for host game tone mapping.
     std::uint16_t game_hdr_peak_nits {};
+    // Largest encoded frame, in bytes, that still fits the wire protocol's FEC
+    // blocks (four of at most 255 shards) at the configured FEC percentage.
+    // Computed by the video thread from the negotiated packet size; 0 means no
+    // cap. The VAAPI encoder hands it to the driver as max_frame_size so no
+    // frame ever leaves without FEC parity — see fec_fit_data_packets().
+    std::size_t fec_fit_bytes {};
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

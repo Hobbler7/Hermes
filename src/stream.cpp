@@ -74,6 +74,8 @@ import hermes.client_link_monitor;
 #define IDX_SET_CLIPBOARD 16
 #define IDX_FILE_TRANSFER_NONCE_REQUEST 17
 #define IDX_SET_ADAPTIVE_TRIGGERS 18
+#define IDX_INPUT_ECHO 19
+#define IDX_INPUT_ECHO_REPLY 20
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -95,6 +97,8 @@ static const short packetTypes[] = {
   0x3001,  // Set Clipboard (Apollo protocol extension)
   0x3002,  // File transfer nonce request (Apollo protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
+  0x5504,  // Input echo request (Hermes P8 input-latency instrumentation)
+  0x5505,  // Input echo reply (Hermes P8 input-latency instrumentation)
 };
 
 namespace asio = boost::asio;
@@ -197,6 +201,17 @@ namespace stream {
     std::uint16_t id;
     std::uint16_t left;
     std::uint16_t right;
+  };
+
+  // Chain-audit P8 input-latency instrumentation. The client stamps an input-echo
+  // request with 8 bytes of its own monotonic time; this carries those bytes back
+  // verbatim so the client can time the input-direction round trip. The host never
+  // interprets the payload, so no clock synchronization between host and client is
+  // implied or required.
+  struct control_input_echo_t {
+    control_header_v2 header;
+
+    std::uint8_t timestamp[8];
   };
 
   struct control_set_motion_event_t {
@@ -415,6 +430,10 @@ namespace stream {
       std::string client_name;
       std::atomic<std::uint64_t> bytes_sent {0};
       std::atomic<std::uint64_t> frames_sent {0};
+      /// Video datagrams we tried to hand to the socket, versus ones the socket refused.
+      /// A nonzero count means the host, not the network, dropped video.
+      std::atomic<std::uint64_t> packets_requested {0};
+      std::atomic<std::uint64_t> packets_refused {0};
       std::atomic<std::int64_t> last_loss_ms {0};
 
       int lowseq;
@@ -896,6 +915,29 @@ namespace stream {
 
       std::vector<platf::buffer_descriptor_t> payload_buffers;
 
+      // buffer_t has no capacity(), so track what each one can hold and let a
+      // fec_t that lives across frames keep the allocations it already made.
+      size_t shards_capacity {0};
+      size_t shards_p_capacity {0};
+      size_t headers_capacity {0};
+
+      void reserve(size_t shard_bytes, size_t shard_count, size_t header_bytes) {
+        if (shard_bytes > shards_capacity) {
+          shards = util::buffer_t<char> {shard_bytes};
+          shards_capacity = shard_bytes;
+        }
+        if (shard_count > shards_p_capacity) {
+          shards_p = util::buffer_t<uint8_t *> {shard_count};
+          shards_p_capacity = shard_count;
+        }
+        if (header_bytes > headers_capacity) {
+          headers = util::buffer_t<char> {header_bytes};
+          headers_capacity = header_bytes;
+        }
+        payload_buffers.clear();
+        payload_buffers.reserve(2);
+      }
+
       char *data(size_t el) {
         return (char *) shards_p[el];
       }
@@ -909,7 +951,36 @@ namespace stream {
       }
     };
 
-    static fec_t encode(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
+    // The parity matrix of a Reed-Solomon codec depends only on how many data
+    // and parity shards it has, but computing it (a Vandermonde matrix and its
+    // inversion) costs real time. Frames ask for the same shard counts over and
+    // over, so keep the codecs around instead of building one per FEC block.
+    class rs_cache_t {
+    public:
+      reed_solomon *get(size_t data_shards, size_t parity_shards) {
+        auto key = ((uint64_t) data_shards << 32) | (uint64_t) parity_shards;
+
+        for (auto &entry: _entries) {
+          if (entry.first == key) {
+            return entry.second.get();
+          }
+        }
+
+        auto rs = rs_t {reed_solomon_new((int) data_shards, (int) parity_shards)};
+        if (!rs) {
+          return nullptr;
+        }
+        auto *rs_ptr = rs.get();
+        _entries.emplace_back(key, std::move(rs));
+
+        return rs_ptr;
+      }
+
+    private:
+      std::vector<std::pair<uint64_t, rs_t>> _entries;
+    };
+
+    static bool encode(fec_t &result, rs_cache_t &rs_cache, const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
       auto payload_size = payload.size();
 
       auto pad = payload_size % blocksize != 0;
@@ -931,10 +1002,12 @@ namespace stream {
       // If we need to store a zero-padded data shard, allocate that first to
       // to keep the shards in order and reduce buffer fragmentation
       auto parity_shard_offset = pad ? 1 : 0;
-      util::buffer_t<char> shards {(parity_shard_offset + parity_shards) * blocksize};
-      util::buffer_t<uint8_t *> shards_p {nr_shards};
-      std::vector<platf::buffer_descriptor_t> payload_buffers;
-      payload_buffers.reserve(2);
+      auto shard_bytes = (parity_shard_offset + parity_shards) * blocksize;
+      result.reserve(shard_bytes, nr_shards, nr_shards * prefixsize);
+
+      auto &shards = result.shards;
+      auto &shards_p = result.shards_p;
+      auto &payload_buffers = result.payload_buffers;
 
       // Point into the payload buffer for all except the final padded data shard
       auto next = std::begin(payload);
@@ -960,7 +1033,7 @@ namespace stream {
       }
 
       // Add a payload buffer describing the shard buffer
-      payload_buffers.emplace_back(std::begin(shards), shards.size());
+      payload_buffers.emplace_back(std::begin(shards), shard_bytes);
 
       if (fecpercentage != 0) {
         // Point into our allocated buffer for the parity shards
@@ -969,22 +1042,21 @@ namespace stream {
         }
 
         // packets = parity_shards + data_shards
-        rs_t rs {reed_solomon_new(data_shards, parity_shards)};
+        auto *rs = rs_cache.get(data_shards, parity_shards);
+        if (!rs) {
+          return false;
+        }
 
-        reed_solomon_encode(rs.get(), shards_p.begin(), nr_shards, blocksize);
+        reed_solomon_encode(rs, shards_p.begin(), nr_shards, blocksize);
       }
 
-      return {
-        data_shards,
-        nr_shards,
-        fecpercentage,
-        blocksize,
-        prefixsize,
-        std::move(shards),
-        util::buffer_t<char> {nr_shards * prefixsize},
-        std::move(shards_p),
-        std::move(payload_buffers),
-      };
+      result.data_shards = data_shards;
+      result.nr_shards = nr_shards;
+      result.percentage = fecpercentage;
+      result.blocksize = blocksize;
+      result.prefixsize = prefixsize;
+
+      return true;
     }
   }  // namespace fec
 
@@ -995,18 +1067,23 @@ namespace stream {
    * @param data1 The first data buffer.
    * @param data2 The second data buffer.
    */
-  std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
+  void concat_and_insert(std::vector<uint8_t> &result, uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
     auto data_size = data1.size() + data2.size();
     auto pad = data_size % slice_size != 0;
     auto elements = data_size / slice_size + (pad ? 1 : 0);
 
-    std::vector<uint8_t> result;
     result.resize(elements * insert_size + data_size);
 
     auto next = std::begin(data1);
     auto end = std::end(data1);
     for (auto x = 0; x < elements; ++x) {
       void *p = &result[x * (insert_size + slice_size)];
+
+      // The caller may hand us a buffer it has used before, so the inserted
+      // region does not start out zeroed the way a fresh allocation did.
+      // Fields such as the RTP reserved bytes are never written later, so they
+      // have to be cleared here.
+      std::memset(p, 0, (size_t) insert_size);
 
       // For the last iteration, only copy to the end of the data
       if (x == elements - 1) {
@@ -1029,7 +1106,11 @@ namespace stream {
         next += slice_size;
       }
     }
+  }
 
+  std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
+    std::vector<uint8_t> result;
+    concat_and_insert(result, insert_size, slice_size, data1, data2);
     return result;
   }
 
@@ -1191,6 +1272,37 @@ namespace stream {
   }
 
   /**
+   * @brief Bounce an input-echo timestamp straight back to the client.
+   *
+   * Chain-audit P8 instrumentation: the client timestamps an input-echo packet
+   * with its own monotonic clock and times the bounce, giving the input-direction
+   * round trip. The 8 payload bytes are copied through verbatim and never
+   * interpreted, so this measures latency without any host/client clock sync.
+   * @return 0 on success.
+   */
+  int send_input_echo_reply(session_t *session, std::string_view ts) {
+    if (!session->control.peer) {
+      return -1;
+    }
+
+    control_input_echo_t plaintext {};
+    plaintext.header.type = packetTypes[IDX_INPUT_ECHO_REPLY];
+    plaintext.header.payloadLength = sizeof(control_input_echo_t) - sizeof(control_header_v2);
+    std::copy(ts.begin(), ts.end(), std::begin(plaintext.timestamp));
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+
+    auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send input echo reply"sv;
+      return -1;
+    }
+
+    return 0;
+  }
+
+  /**
    * @brief Tell a client its stream ended gracefully, and flush it out.
    *
    * Runs on the control thread, which owns the session's control cipher and
@@ -1217,6 +1329,17 @@ namespace stream {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
       session->client_link.on_periodic_ping();
+    });
+
+    // Chain-audit P8: the client measures input-direction latency by sending a
+    // timestamped echo packet and timing the bounce. The 8 timestamp bytes are
+    // echoed verbatim (send_input_echo_reply); the host never interprets them.
+    server->map(packetTypes[IDX_INPUT_ECHO], [](session_t *session, const std::string_view &payload) {
+      if (payload.size() < sizeof(std::uint64_t)) {
+        BOOST_LOG(verbose) << "Ignoring a malformed input echo ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      send_input_echo_reply(session, payload.substr(0, sizeof(std::uint64_t)));
     });
 
     server->map(frame_fec_status_type, [](session_t *session, const std::string_view &payload) {
@@ -1252,6 +1375,21 @@ namespace stream {
       std::chrono::milliseconds t {stats->interval_ms};
 
       auto lastGoodFrame = stats->last_good_frame;
+
+      // The client's own tally of what it lost. Unlike FEC status reports,
+      // which only cover blocks the client saw a packet of, this also counts
+      // frames that never reached its socket at all. Adaptive FEC reads it so
+      // a client that sends no FEC reports is not mistaken for a clean link.
+      if (count > 0) {
+        session->video_loss.on_loss_stats(static_cast<std::uint64_t>(count));
+
+        // Reports only carry a count when the client actually lost something,
+        // so this is rare enough to log where anyone can see it. It also proves
+        // the client's loss tally reached us: without it a session with no FEC
+        // reports looks identical whether the link was clean or the reports
+        // never arrived.
+        BOOST_LOG(info) << "Client reported "sv << count << " lost video packets over "sv << t.count() << " ms"sv;
+      }
 
       BOOST_LOG(verbose)
         << "type [IDX_LOSS_STATS]"sv << std::endl
@@ -1735,6 +1873,9 @@ namespace stream {
   void videoBroadcastThread(udp::socket &sock) {
     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+    // The producer side sets the same policy; this is idempotent and covers
+    // a broadcast thread that creates the queue first (see set_drop_oldest).
+    packets->set_drop_oldest([](const auto &p) { return p && p->is_idr(); });
     auto video_epoch = std::chrono::steady_clock::now();
 
     // Video traffic is sent on this thread
@@ -1755,6 +1896,28 @@ namespace stream {
     }
 
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
+
+    // Most recent genuine capture time seen on this stream. Re-encoded frames
+    // (static-screen re-encodes, forced IDRs with no new image) carry no capture
+    // timestamp of their own. Reporting them as 0 latency makes the client's
+    // host-latency average silently drop exactly the frames a stalled client is
+    // waiting on — the client skips frames whose latency reads 0 — so the metric
+    // looked best-case precisely during a stall. Remembering the last real capture
+    // lets those frames report the true age of the content they carry instead.
+    // NOTE: on a long-static screen this age grows until the 0.1 ms field saturates
+    // (~6.55 s); that is the honest content age, not a pipeline backlog.
+    std::optional<std::chrono::steady_clock::time_point> last_capture_timestamp;
+
+    // Frames are split into FEC blocks of roughly the same size, so the scratch
+    // buffers and the Reed-Solomon codecs below are reused from one frame to the
+    // next instead of being rebuilt 60 times a second. Each block is fully sent
+    // before the next one is encoded, so a single set is enough.
+    fec::fec_t shards;
+    fec::rs_cache_t rs_cache;
+
+    // Space for the frame with packet headers woven in. Same reason as above:
+    // every frame needs one, and only its size matters between frames.
+    std::vector<uint8_t> payload_new;
 
     while (auto packet_owner = packets->pop()) {
       auto *packet = packet_owner.get();
@@ -1826,13 +1989,26 @@ namespace stream {
         frame_header.lastPayloadLen = session->config.packetsize - sizeof(NV_VIDEO_PACKET);
       }
 
-      if (packet->frame_timestamp) {
-        auto duration_to_latency = [](const std::chrono::steady_clock::duration &duration) {
-          const auto duration_us = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
-          return (uint16_t) std::clamp<decltype(duration_us)>((duration_us + 50) / 100, 0, std::numeric_limits<uint16_t>::max());
-        };
+      auto duration_to_latency = [](const std::chrono::steady_clock::duration &duration) {
+        const auto duration_us = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+        return (uint16_t) std::clamp<decltype(duration_us)>((duration_us + 50) / 100, 0, std::numeric_limits<uint16_t>::max());
+      };
 
-        uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - *packet->frame_timestamp);
+      // Latency is how old the frame's content is when it goes on the wire. A normal
+      // frame carries its own capture time; a re-encoded frame falls back to the last
+      // genuine capture (last_capture_timestamp) so it reports real content age rather
+      // than 0. Only a re-encode seen before any capture was ever stamped reports 0.
+      // This reads packet->frame_timestamp but never writes it, so the RTP-timestamp
+      // synthesis below (which keys off it being null for duplicates) is unaffected.
+      std::optional<std::chrono::steady_clock::time_point> latency_origin = packet->frame_timestamp;
+      if (latency_origin) {
+        last_capture_timestamp = latency_origin;
+      } else {
+        latency_origin = last_capture_timestamp;
+      }
+
+      if (latency_origin) {
+        uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - *latency_origin);
         frame_header.frame_processing_latency = latency;
         frame_processing_latency_logger.collect_and_log(latency / 10.);
       } else {
@@ -1845,13 +2021,13 @@ namespace stream {
         // can size parity to the observed worst second instead of a fixed guess.
         const auto since_epoch = std::chrono::steady_clock::now().time_since_epoch();
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(since_epoch).count();
-        fecPercentage = session->adaptive_fec.percentage(session->video_loss.sent_data_packets(), session->video_loss.missing_packets(), session->video_loss.reported_blocks(), now_ms, config::stream.fec_percentage, config::stream.adaptive_fec_max_percentage);
+        fecPercentage = session->adaptive_fec.percentage(session->video_loss.sent_data_packets(), session->video_loss.missing_packets_estimate(), session->video_loss.loss_reports_received(), now_ms, config::stream.fec_percentage, config::stream.adaptive_fec_max_percentage);
       }
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
-      auto payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
+      concat_and_insert(payload_new, sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
 
       payload = std::string_view {(char *) payload_new.data(), payload_new.size()};
 
@@ -1914,8 +2090,33 @@ namespace stream {
       }
 
       try {
-        // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
-        size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
+        // Pacing used to be capped at 80% of a gigabit, which at the bitrates
+        // we stream is never the slower of the two, so every frame left the
+        // socket in one burst. Pacing every frame turned out to cost latency
+        // without reducing loss, so only frames that are a burst get paced:
+        // ones many times the share of the bitrate they were allotted. Those
+        // are spread over a couple of frame intervals at a multiple of the
+        // session bitrate, which is what the link is expected to absorb.
+        const auto frame_data_packets = (payload.size() + blocksize - 1) / blocksize;
+        const auto frame_packets = frame_data_packets * (100 + fecPercentage) / 100;
+        size_t ratecontrol_packets_in_1ms = paced_packets_in_1ms(
+          session->config.monitor.bitrate, blocksize, config::stream.burst_pacing_multiplier,
+          frame_packets, session->config.monitor.framerate
+        );
+
+        if (ratecontrol_packets_in_1ms == 0) {
+          // No bitrate or multiplier to pace by; keep the old wire ceiling.
+          ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
+        }
+
+        if (ratecontrol_packets_in_1ms < frame_packets) {
+          const auto spread_ms = (std::chrono::nanoseconds {1ms} * frame_packets / ratecontrol_packets_in_1ms);
+          BOOST_LOG(verbose) << "Pacing "sv << frame_packets << " packets over "sv
+                             << std::chrono::duration_cast<std::chrono::microseconds>(spread_ms).count() / 1000.0
+                             << " ms at "sv << ratecontrol_packets_in_1ms << " packets/ms ("sv
+                             << config::stream.burst_pacing_multiplier << "x the "sv << session->config.monitor.bitrate
+                             << " kbps stream bitrate)"sv;
+        }
 
         // Send less than 64K in a single batch.
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
@@ -1935,6 +2136,7 @@ namespace stream {
 
         auto blockIndex = 0;
         bool sent_frame = false;
+        bool refused_logged = false;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
           auto packets = (current_payload.size() + (blocksize - 1)) / blocksize;
 
@@ -1959,7 +2161,12 @@ namespace stream {
 
           frame_fec_latency_logger.first_point_now();
           // If video encryption is enabled, we allocate space for the encryption header before each shard
-          auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          if (!fec::encode(shards, rs_cache, current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0)) {
+            // Without a parity codec there is nothing that can repair these
+            // shards, so skip this block rather than send it unprotected.
+            BOOST_LOG(error) << "Unable to prepare FEC for this frame, dropping it"sv;
+            return;
+          }
           frame_fec_latency_logger.second_point_now_and_log();
 
           auto peer_address = session->video.peer.address();
@@ -2052,8 +2259,10 @@ namespace stream {
               auto packets_sent = platf::send_batch(batch_info);
               if (packets_sent < current_batch_size) {
                 // Retry the batch packet by packet if the batched send did not complete.
+                // Start after the packets the batch already left; resending them would
+                // push duplicates into a socket that just told us it was full.
                 BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
-                for (auto y = 0; y < current_batch_size; y++) {
+                for (auto y = (int) packets_sent; y < (int) current_batch_size; y++) {
                   auto send_info = platf::send_info_t {
                     shards.prefix(next_shard_to_send + y),
                     shards.prefixsize,
@@ -2071,6 +2280,16 @@ namespace stream {
                 }
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
+              if (packets_sent < current_batch_size) {
+                auto refused = current_batch_size - packets_sent;
+                session->video.packets_refused.fetch_add(refused, std::memory_order_relaxed);
+                if (!refused_logged) {
+                  refused_logged = true;
+                  BOOST_LOG(warning) << "Video socket refused packets to "sv << session->video.client_name
+                                     << "; this frame and the rest of the session are counted in the session stats"sv;
+                }
+              }
+              session->video.packets_requested.fetch_add(current_batch_size, std::memory_order_relaxed);
               if (packets_sent && !sent_frame) {
                 session->video.frames_sent.fetch_add(1, std::memory_order_relaxed);
                 sent_frame = true;
@@ -2285,11 +2504,13 @@ namespace stream {
       return -1;
     }
 
-    // Set video socket send buffer size (SO_SENDBUF) to 1MB
+    // Set the video socket send buffer (SO_SNDBUF). A single oversized encoded frame can be
+    // close to 2 MB of datagrams, so a 1 MB buffer leaves the kernel queueing the burst and
+    // reporting EAGAIN instead of letting our pacing decide when the burst leaves.
     try {
-      ctx.video_sock.set_option(boost::asio::socket_base::send_buffer_size(1024 * 1024));
+      ctx.video_sock.set_option(boost::asio::socket_base::send_buffer_size(4 * 1024 * 1024));
     } catch (...) {
-      BOOST_LOG(error) << "Failed to set video socket send buffer size (SO_SENDBUF)";
+      BOOST_LOG(error) << "Failed to set video socket send buffer size (SO_SNDBUF)";
     }
 
     ctx.video_sock.bind(udp::endpoint(protocol, video_port), ec);
@@ -2502,6 +2723,17 @@ namespace stream {
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
+    // FEC-fit frame size cap for the encoder (video::config_t::fec_fit_bytes):
+    // the protocol's FEC blocks — four of at most 255 shards — can only carry
+    // parity for frames up to fec_fit_data_packets() data packets at the
+    // configured FEC percentage; a bigger frame leaves with 0% FEC and one lost
+    // packet drops the whole frame. 95% of the ceiling leaves room for the
+    // driver's enforcement granularity; the 16 is the RTP header every video
+    // packet carries (MAX_RTP_HEADER_SIZE in moonlight-common-c). Below a sane
+    // packet size there is no block size to derive from, so no cap.
+    session->config.monitor.fec_fit_bytes = session->config.packetsize >= 512 ?
+      fec_fit_data_packets(config::stream.fec_percentage) *
+        (static_cast<std::size_t>(session->config.packetsize) + 16) * 95 / 100 : 0;
     video::capture(session->mail, session->config.monitor, session);
   }
 
@@ -2559,6 +2791,7 @@ namespace stream {
         session.video.frames_sent.load(std::memory_order_relaxed),
         session.video_loss.dropped_frames(),
         session.video_loss.reported_blocks(),
+        session.video.packets_refused.load(std::memory_order_relaxed),
         loss_ms != 0 && now_ms - loss_ms <= 10'000,
       };
     }

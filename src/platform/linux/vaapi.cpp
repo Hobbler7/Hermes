@@ -222,7 +222,7 @@ namespace va {
       return VAProfileNone;
     }
 
-    void init_codec_options(AVCodecContext *ctx, AVDictionary **options) override {
+    void init_codec_options(AVCodecContext *ctx, AVDictionary **options, std::size_t fec_fit_bytes) override {
       auto va_profile = get_va_profile(ctx);
       if (va_profile == VAProfileNone || !is_va_profile_supported(va_profile)) {
         // Don't bother doing anything if the profile isn't supported
@@ -254,10 +254,14 @@ namespace va {
       VAConfigAttrib slice_attr = {VAConfigAttribEncMaxSlices};
       status = vaGetConfigAttributes(va_display, va_profile, va_entrypoint, &slice_attr, 1);
       if (status != VA_STATUS_SUCCESS) {
-        // Assume only a single slice is supported
-        slice_attr.value = 1;
+        // A driver that does not answer the question is not a ceiling: assuming
+        // a single slice here would silently undo both the client's slice
+        // request and vaapi_min_slices. Leave the slice count as it was set.
+        slice_attr.value = 0;
       }
-      if (ctx->slices > slice_attr.value) {
+      // A value of 0 means the driver reported no maximum, which would ask the
+      // encoder for no slices at all rather than no limit.
+      if (slice_attr.value > 0 && ctx->slices > slice_attr.value) {
         BOOST_LOG(info) << "Limiting slice count to encoder maximum: "sv << slice_attr.value;
         ctx->slices = slice_attr.value;
       }
@@ -279,10 +283,25 @@ namespace va {
         strstr(vendor, "RADV") ||
         strstr(vendor, "radeonsi")
       );
-      if (config::video.vaapi.strict_rc_buffer ||
-          (vendor && strstr(vendor, "Intel")) ||
-          amd_or_mesa_vaapi ||
-          ctx->codec_id == AV_CODEC_ID_AV1) {
+
+      // The known good cases, which is what "auto" means: Intel GPUs, AMD and
+      // Mesa drivers, and AV1 on any driver.
+      const bool detected_strict =
+        (vendor && strstr(vendor, "Intel")) ||
+        amd_or_mesa_vaapi ||
+        ctx->codec_id == AV_CODEC_ID_AV1;
+
+      // "enabled" forces the single frame VBV even on a driver we cannot
+      // identify. "disabled" gives the driver its own VBV window back, but only
+      // where the option says it applies: H.264 and HEVC on an AMD GPU. It does
+      // not undo the AV1 case, where the oversized frames are worse.
+      const bool forced_on = config::video.vaapi.strict_rc_buffer == "enabled"sv;
+      const bool forced_off =
+        config::video.vaapi.strict_rc_buffer == "disabled"sv &&
+        amd_or_mesa_vaapi &&
+        (ctx->codec_id == AV_CODEC_ID_H264 || ctx->codec_id == AV_CODEC_ID_HEVC);
+
+      if (!forced_off && (forced_on || detected_strict)) {
         ctx->rc_buffer_size = ctx->bit_rate * ctx->framerate.den / ctx->framerate.num;
 
         // radeonsi accepts the VBV size in VBR but does not hold frames to it:
@@ -309,15 +328,51 @@ namespace va {
         BOOST_LOG(warning) << "Using CQP rate control"sv;
         av_dict_set_int(options, "qp", config::video.qp, 0);
       } else {
-        // For remaining VAAPI encoders (typically AMD H.264/HEVC), explicitly
-        // select a rate control mode. The VBV buffer size is already set by
-        // the common encoder code in video.cpp.
+        if (forced_off) {
+          // video.cpp already sized the buffer to one frame of bits, so say
+          // plainly that the user asked for the encoder's own window instead.
+          ctx->rc_buffer_size = 0;
+          BOOST_LOG(info) << "vaapi_strict_rc_buffer is disabled: leaving the VBV window to the encoder"sv;
+        }
+        // For VAAPI encoders we do not recognize, or for AMD H.264/HEVC when
+        // the strict buffer is turned off, just select a rate control mode.
         if (rc_attr.value & VA_RC_CBR) {
           BOOST_LOG(info) << "Using CBR rate control"sv;
           av_dict_set(options, "rc_mode", "CBR", 0);
         } else if (rc_attr.value & VA_RC_VBR) {
           BOOST_LOG(info) << "Using VBR rate control"sv;
           av_dict_set(options, "rc_mode", "VBR", 0);
+        }
+      }
+
+      // FEC-fit frame size cap: the caller computed the largest frame that
+      // still fits the wire protocol's FEC blocks — four blocks of at most 255
+      // shards — at the configured FEC percentage. A frame over that ceiling
+      // leaves with 0% FEC, and one lost packet then drops the whole frame,
+      // which is the freeze the client waits out with an IDR request. Handing
+      // ffmpeg's VAAPI encoder the max_frame_size option keeps frames inside
+      // the ceiling; radeonsi enforces it from the second picture of a stream
+      // on (the very first frame ignores it). Only where the encoder runs CBR
+      // or VBR — ffmpeg rejects the cap under CQP — and only where the driver
+      // reports single-pass MaxFrameSize support, which is what ffmpeg itself
+      // requires before accepting the option.
+      if (fec_fit_bytes > 0 && config::video.vaapi.frame_size_cap != "disabled"sv &&
+          (rc_attr.value & (VA_RC_CBR | VA_RC_VBR))) {
+        VAConfigAttrib mfs_attr = {VAConfigAttribMaxFrameSize};
+        const auto mfs_status = vaGetConfigAttributes(va_display, va_profile, va_entrypoint, &mfs_attr, 1);
+        VAConfigAttribValMaxFrameSize mfs_support {};
+        mfs_support.value = mfs_attr.value;
+        const bool mfs_supported = mfs_status == VA_STATUS_SUCCESS &&
+                                   mfs_attr.value != VA_ATTRIB_NOT_SUPPORTED &&
+                                   (mfs_support.bits.max_frame_size || !mfs_support.bits.multiple_pass);
+        if (mfs_supported || config::video.vaapi.frame_size_cap == "enabled"sv) {
+          av_dict_set_int(options, "max_frame_size", static_cast<int>(fec_fit_bytes), 0);
+          BOOST_LOG(info) << "Capping encoded frame size at "sv << fec_fit_bytes / 1024 << " KiB to fit FEC"sv;
+          if (!mfs_supported) {
+            BOOST_LOG(info) << "Driver did not report MaxFrameSize support; frames may still exceed the cap"sv;
+          }
+        } else {
+          BOOST_LOG(info) << "Max frame size cap skipped: driver does not report MaxFrameSize support"sv;
         }
       }
     }
@@ -790,7 +845,7 @@ namespace va {
     va->va_display = display.get();
 
     vaSetErrorCallback(display.get(), __log, &error);
-    vaSetErrorCallback(display.get(), __log, &info);
+    vaSetInfoCallback(display.get(), __log, &info);
 
     int major, minor;
     auto status = vaInitialize(display.get(), &major, &minor);
@@ -876,13 +931,20 @@ namespace va {
       return false;
     }
 
+    // AV1Profile0 covers both 8 and 10 bit 4:2:0, so one question is enough.
+    // Asked only when the user pinned AV1 on, the same as HEVC above.
+    if (video::active_av1_mode > 1 && !query(display.get(), VAProfileAV1Profile0)) {
+      BOOST_LOG(error) << "This GPU cannot encode AV1, which av1_mode requires"sv;
+      return false;
+    }
+
     return true;
   }
 
-  int encode_capability(int fd) {
+  encode_caps_t encode_capability(int fd) {
     va::display_t display {vaGetDisplayDRM(fd)};
     if (!display) {
-      return 0;
+      return {};
     }
     // libva reports its driver search on stderr; a ranking pass is not the
     // place for it.
@@ -891,35 +953,60 @@ namespace va {
 
     int major, minor;
     if (vaInitialize(display.get(), &major, &minor) != VA_STATUS_SUCCESS) {
-      return 0;
+      return {};
     }
 
-    const auto encodes = [&](VAProfile profile) {
+    const auto encode_entrypoint = [&](VAProfile profile) -> int {
       std::vector<VAEntrypoint> entrypoints(vaMaxNumEntrypoints(display.get()));
       int count = 0;
       if (vaQueryConfigEntrypoints(display.get(), profile, entrypoints.data(), &count) != VA_STATUS_SUCCESS) {
-        return false;
+        return 0;
       }
       entrypoints.resize(count);
-      return std::ranges::any_of(entrypoints, [](VAEntrypoint entrypoint) {
+      const auto found = std::ranges::find_if(entrypoints, [](VAEntrypoint entrypoint) {
         return entrypoint == VAEntrypointEncSlice || entrypoint == VAEntrypointEncSliceLP;
       });
+      return found == entrypoints.end() ? 0 : (int) *found;
+    };
+
+    const auto encodes = [&](VAProfile profile) {
+      return encode_entrypoint(profile) != 0;
     };
 
     if (!encodes(VAProfileH264Main) && !encodes(VAProfileH264High)) {
-      return 0;
+      return {};
     }
-    int capability = 1;
+    encode_caps_t caps;
+    caps.codecs = 1;
     if (encodes(VAProfileHEVCMain)) {
-      capability |= 2;
+      caps.codecs |= 2;
     }
     if (encodes(VAProfileHEVCMain10)) {
-      capability |= 4;
+      caps.codecs |= 4;
     }
     if (encodes(VAProfileAV1Profile0)) {
-      capability |= 8;
+      caps.codecs |= 8;
     }
-    return capability;
+
+    // The largest frame this encoder will take. Codec support alone is not
+    // enough to choose between two GPUs: an old integrated GPU can encode
+    // everything at 1080p and nothing at 4K, which is worth knowing even when
+    // it does not decide the ranking.
+    if (const auto entrypoint = encode_entrypoint(VAProfileH264High); entrypoint) {
+      std::array<VAConfigAttrib, 2> attrs {
+        VAConfigAttrib {VAConfigAttribMaxPictureWidth},
+        VAConfigAttrib {VAConfigAttribMaxPictureHeight},
+      };
+      if (vaGetConfigAttributes(display.get(), VAProfileH264High, (VAEntrypoint) entrypoint, attrs.data(), (int) attrs.size()) == VA_STATUS_SUCCESS) {
+        // A driver that has no opinion reports 0, or every bit set.
+        const auto usable = [](unsigned int value) {
+          return value > 0 && value != ~0U && value <= 0xFFFFU ? (int) value : 0;
+        };
+        caps.max_width = usable(attrs[0].value);
+        caps.max_height = usable(attrs[1].value);
+      }
+    }
+    return caps;
   }
 
   std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, file_t &&card, int offset_x, int offset_y, bool vram, bool pq_rgb10) {

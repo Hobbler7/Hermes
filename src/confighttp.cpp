@@ -3182,6 +3182,7 @@ namespace confighttp {
           {"rtt_ms", video.rtt_ms >= 0 ? nlohmann::json(video.rtt_ms) : nlohmann::json()},
           {"rtt_variation_ms", video.rtt_variation_ms >= 0 ? nlohmann::json(video.rtt_variation_ms) : nlohmann::json()},
           {"reported_frame_loss_percent", std::move(loss)},
+          {"packets_refused", video.packets_refused},
           {"recent_loss", video.recent_loss},
         });
       }

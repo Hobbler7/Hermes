@@ -2759,6 +2759,47 @@ whole stream.
   </tbody>
 </table>
 
+### burst_pacing_multiplier
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>
+
+A frame whose packets are more than twice its share of the session bitrate — a key frame at a scene
+change, usually — is spread over a couple of frame intervals at this multiple of the session bitrate,
+instead of leaving as one burst at the wire rate. A burst is what overruns a queue on the path and
+loses packets, and a frame that large cannot be both spread and on time, so this trades a little
+latency for keeping the frame the frames after it depend on. Frames inside their share of the bitrate
+are sent as fast as the link allows: pacing the steady stream measured as pure latency and did not
+reduce loss. Set to `0` to send every frame as fast as the link allows.
+
+:::note
+
+A paced frame is logged at `verbose` as `Pacing N packets over T ms`. Frames larger than the
+protocol's FEC blocks can carry are logged separately as `Abnormally large encoded frame`; if that
+warning appears often the encoder's rate control is the problem, and pacing only limits the damage.
+
+:::
+
+    </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`3`</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colSpan={2}>0-100</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`burst_pacing_multiplier = 3`</td>
+    </tr>
+  </tbody>
+</table>
+
 ### qp
 
 <table>
@@ -3504,12 +3545,19 @@ Only applies to the NVIDIA NVENC [encoder](#encoder).
         <td>Description</td>
         <td colSpan={2}>
 
-Enabling this option can avoid dropped frames over the network during scene changes, but video quality may
-be reduced during motion.
+Keep a single frame of bits as the encoder's buffer window, so no frame is ever
+much larger than the network can carry. This avoids dropped frames over the
+network during scene changes, at the cost of video quality during motion.
+
+`auto` (the default) applies it on Intel, AMD and Mesa drivers, and for AV1 on
+any driver — which covers every VA-API driver in common use. `enabled` applies
+it regardless of the driver, which only matters for a driver Hermes does not
+recognize. `disabled` leaves the buffer window to the encoder.
 
 :::note
 
-This option only applies for H.264 and HEVC when using VA-API [encoder](#encoder) on AMD GPUs.
+`disabled` only applies for H.264 and HEVC when using VA-API [encoder](#encoder)
+on AMD GPUs. It does not relax the limit on Intel or for AV1.
 
 :::
 
@@ -3517,11 +3565,47 @@ This option only applies for H.264 and HEVC when using VA-API [encoder](#encoder
     </tr>
     <tr>
         <td>Default</td>
-        <td colSpan={2}>`disabled`</td>
+        <td colSpan={2}>`auto`</td>
     </tr>
     <tr>
         <td>Example</td>
-        <td colSpan={2}>`vaapi_strict_rc_buffer = enabled`</td>
+        <td colSpan={2}>`vaapi_strict_rc_buffer = disabled`</td>
+    </tr>
+  </tbody>
+</table>
+
+### vaapi_frame_size_cap
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>
+
+Cap the size of encoded frames so every frame still fits the protocol's FEC
+blocks (four blocks of at most 255 shards). A frame over that ceiling leaves
+with 0% FEC, and one lost packet then drops the whole frame — the client
+freezes until a keyframe request heals it. The cap is derived from the
+negotiated packet size and the configured FEC percentage, so capped frames
+keep their parity.
+
+Only meaningful for the VA-API [encoder](#encoder) on drivers that report a
+max-frame-size attribute. radeonsi enforces the cap from the second picture of
+a stream on; the very first frame of a stream ignores it.
+
+`auto` (the default) applies it where the driver reports support. `enabled`
+forces it even where the driver's answer is unknown. `disabled` turns the cap
+off.
+
+    </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`auto`</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`vaapi_frame_size_cap = disabled`</td>
     </tr>
   </tbody>
 </table>
