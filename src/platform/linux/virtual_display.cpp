@@ -8754,6 +8754,18 @@ namespace VDISPLAY {
     return matches;
   }
 
+  std::string findActiveHermesKmsDisplay() {
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+
+    for (const auto &[guid, vdinfo] : virtual_displays) {
+      if (vdinfo.active && vdinfo.using_hermes_kms) {
+        return vdinfo.name;
+      }
+    }
+
+    return "";
+  }
+
   // ============================================================================
   // EVDI-specific functions for KMS integration
   // ============================================================================

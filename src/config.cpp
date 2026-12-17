@@ -217,6 +217,7 @@ namespace config {
     "/usr/lib/hermes-kms/hermes-kms-kwin"s,  // hermes_kms_detached_drm_launcher
     false,  // hermes_kms_plasma_gpu_pairing
     "gamescope"s,  // isolation_method
+    false,  // cursor_mode
 
     {
       video_t::dd_t::config_option_e::disabled,  // configuration_option
@@ -956,6 +957,7 @@ namespace config {
     string_f(vars, "hermes_kms_detached_drm_launcher", video.hermes_kms_detached_drm_launcher);
     bool_f(vars, "hermes_kms_plasma_gpu_pairing", video.hermes_kms_plasma_gpu_pairing);
     string_restricted_f(vars, "isolation_method", video.isolation_method, {"gamescope"sv, "kwin_virtual"sv});
+    bool_f(vars, "cursor_mode", video.cursor_mode);
 
     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
     generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);

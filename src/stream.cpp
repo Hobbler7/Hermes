@@ -5,17 +5,23 @@
 
 // standard includes
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <iomanip>
+#include <limits>
 #include <new>
 #include <optional>
 #include <queue>
 #include <system_error>
 #include <utility>
+#include <vector>
+
+// system includes
+#include <unistd.h>
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
@@ -76,6 +82,7 @@ import hermes.client_link_monitor;
 #define IDX_SET_ADAPTIVE_TRIGGERS 18
 #define IDX_INPUT_ECHO 19
 #define IDX_INPUT_ECHO_REPLY 20
+#define IDX_CURSOR_STATE 21
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -99,6 +106,7 @@ static const short packetTypes[] = {
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Input echo request (Hermes P8 input-latency instrumentation)
   0x5505,  // Input echo reply (Hermes P8 input-latency instrumentation)
+  0x5506,  // Cursor state (Hermes cursor mode, phase 3)
 };
 
 namespace asio = boost::asio;
@@ -213,6 +221,39 @@ namespace stream {
 
     std::uint8_t timestamp[8];
   };
+
+  // Cursor mode (phase 3). The client draws the host cursor itself from state
+  // the watcher thread publishes and the control thread sends. State rides
+  // unsequenced — latest-wins, a lost packet is stale until the next. The
+  // client draws its own cursor shape for now; image transfer is deferred
+  // (the driver's image_sequence advances on every committed buffer — KDE
+  // grows the cursor while moving — and HiDPI buffers are large, so a shape
+  // channel needs a framebuffer-identity signal and throttling first; see
+  // the design doc's P3.3). Positions are pixels of the captured output; the
+  // client maps them into its view. All payload fields are little-endian,
+  // like the rumble and motion senders.
+  // Wire layout (padding-free by construction: every field is 4- or 1-byte
+  // aligned and ordered so the compiler inserts no gaps; the two trailing
+  // pad bytes round the struct up and are zero-filled, ignored by the client):
+  //   x i32, y i32, width u32, height u32, visible u8, position_valid u8.
+  // Sequence numbers stay host-side: delivery is unsequenced latest-wins, so
+  // the client never orders or deduplicates by them.
+  struct control_cursor_state_t {
+    control_header_v2 header;
+
+    std::int32_t x;                ///< Cursor position, output pixels.
+    std::int32_t y;
+    std::uint32_t width;           ///< Captured output width in pixels; the
+    std::uint32_t height;          ///< client normalizes x, y against these.
+    std::uint8_t visible;          ///< Cursor visible and display_cursor on.
+    std::uint8_t position_valid;
+  };
+  static_assert(offsetof(control_cursor_state_t, x) == 4, "cursor state wire layout");
+  static_assert(offsetof(control_cursor_state_t, y) == 8, "cursor state wire layout");
+  static_assert(offsetof(control_cursor_state_t, width) == 12, "cursor state wire layout");
+  static_assert(offsetof(control_cursor_state_t, height) == 16, "cursor state wire layout");
+  static_assert(offsetof(control_cursor_state_t, visible) == 20, "cursor state wire layout");
+  static_assert(offsetof(control_cursor_state_t, position_valid) == 21, "cursor state wire layout");
 
   struct control_set_motion_event_t {
     control_header_v2 header;
@@ -353,6 +394,22 @@ namespace stream {
 
     int send(const std::string_view &payload, net::peer_t peer) {
       auto packet = enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_RELIABLE);
+      if (enet_peer_send(peer, 0, packet)) {
+        enet_packet_destroy(packet);
+
+        return -1;
+      }
+
+      return 0;
+    }
+
+    // Cursor mode (phase 3): state messages ride without ENet reliability —
+    // latest-wins, and a lost packet is stale until the next one. Each message
+    // still carries its own sequence for the cipher IV (derived from the
+    // sequence the message carries), so gaps decrypt fine. Same delivery class
+    // the client's unsequenced input already proves in production.
+    int send_unsequenced(const std::string_view &payload, net::peer_t peer) {
+      auto packet = enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_UNSEQUENCED);
       if (enet_peer_send(peer, 0, packet)) {
         enet_packet_destroy(packet);
 
@@ -538,6 +595,45 @@ namespace stream {
     video_loss_monitor_t video_loss;
     /// Parity percentage for the next frame, from what the client reported losing.
     adaptive_fec_t adaptive_fec;
+
+    /// Cursor mode (phase 3): the client draws the host cursor from state
+    /// messages. The watcher drops cursor_burned_in once the client has its
+    /// first state; the capture loop ANDs it with display_cursor.
+    std::atomic<bool> cursor_burned_in {true};
+    /// Set at session setup; the watcher thread only runs when true.
+    bool cursor_mode_enabled {false};
+    std::thread cursorThread;
+
+    /// Latest cursor state the watcher published; the control thread drains
+    /// it (it owns the control cipher and the ENet peer). Latest-wins: a stale
+    /// state is never worth sending.
+    struct cursor_slot_t {
+      std::uint64_t sequence {0};
+      std::uint64_t image_sequence {0};
+      std::int32_t x {0};
+      std::int32_t y {0};
+      bool visible {false};
+      bool position_valid {false};
+      bool state_dirty {false};
+      std::int32_t width {0};   ///< Captured output width in pixels.
+      std::int32_t height {0};  ///< Captured output height in pixels.
+    };
+    sync_util::sync_t<cursor_slot_t> cursor_out;
+
+    /// The newest state that went out, and when. The drain re-sends it once a
+    /// second while the mode is active even when nothing changed, so a still
+    /// cursor does not look like a dead channel to the client's stale overlay
+    /// timer; once the cursor is burned back into video the keepalive stops
+    /// and the client's timer takes over. Written and read on the control
+    /// thread only.
+    std::optional<cursor_slot_t> cursor_last_sent {};
+    std::chrono::steady_clock::time_point cursor_last_send {};
+
+    /// Throttles the drain's state logging: first send logged, then one
+    /// summary per second while the cursor moves.
+    bool cursor_log_first {true};
+    unsigned int cursor_log_count {0};
+    std::chrono::steady_clock::time_point cursor_log_at {};
   };
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
@@ -1303,6 +1399,218 @@ namespace stream {
   }
 
   /**
+   * @brief Send one cursor state message (cursor mode, phase 3).
+   *
+   * Runs on the control thread, which owns the session's control cipher and
+   * ENet peer. The message rides unsequenced: latest-wins, and a lost packet
+   * is stale until the next one.
+   * @return true when the message went out.
+   */
+  bool send_cursor_state(session_t *session, const session_t::cursor_slot_t &slot) {
+    if (!session->control.peer) {
+      return false;
+    }
+
+    control_cursor_state_t plaintext {};
+    plaintext.header.type = packetTypes[IDX_CURSOR_STATE];
+    plaintext.header.payloadLength = sizeof(control_cursor_state_t) - sizeof(control_header_v2);
+    plaintext.x = util::endian::little(slot.x);
+    plaintext.y = util::endian::little(slot.y);
+    plaintext.width = util::endian::little(static_cast<std::uint32_t>(slot.width));
+    plaintext.height = util::endian::little(static_cast<std::uint32_t>(slot.height));
+    plaintext.visible = slot.visible ? 1 : 0;
+    plaintext.position_valid = slot.position_valid ? 1 : 0;
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+
+    auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    if (payload.empty() || session->broadcast_ref->control_server.send_unsequenced(payload, session->control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send cursor state"sv;
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * @brief Publish whatever the cursor watcher published since the last drain
+   * (cursor mode, phase 3).
+   *
+   * Runs on the control thread, which owns the control cipher and the ENet
+   * peer. The slot is latest-wins; only the newest state goes out.
+   * @return true when something went out, which keeps the control loop
+   * spinning fast while the cursor moves.
+   */
+  bool drain_cursor_state(session_t *session) {
+    session_t::cursor_slot_t slot;
+    {
+      auto lg = session->cursor_out.lock();
+      slot = std::move(*session->cursor_out);
+      session->cursor_out->state_dirty = false;
+    }
+
+    // Keepalive: while the client draws the cursor, re-send the newest state
+    // once a second even when nothing changed, so a still cursor does not
+    // read as a dead channel to the client's stale-overlay timer. Once the
+    // cursor is burned back into video the keepalive stops and the client's
+    // timer hides the overlay instead.
+    const auto now = std::chrono::steady_clock::now();
+    const bool keepalive = !slot.state_dirty && session->cursor_last_sent.has_value() &&
+                           !session->cursor_burned_in.load(std::memory_order_relaxed) &&
+                           now - session->cursor_last_send >= 1s;
+    const session_t::cursor_slot_t *out =
+      slot.state_dirty ? &slot : (keepalive ? &*session->cursor_last_sent : nullptr);
+    if (out == nullptr || !send_cursor_state(session, *out)) {
+      return false;
+    }
+
+    if (slot.state_dirty) {
+      session->cursor_last_sent = slot;
+    }
+    session->cursor_last_send = now;
+
+    if (session->cursor_log_first) {
+      session->cursor_log_first = false;
+      session->cursor_log_at = now;
+      BOOST_LOG(debug) << "[cursor] State -> client ("sv << out->x << ", "sv << out->y << ')';
+    } else {
+      ++session->cursor_log_count;
+      if (now - session->cursor_log_at >= 1s) {
+        BOOST_LOG(debug) << "[cursor] "sv << session->cursor_log_count << " states in the last second"sv;
+        session->cursor_log_count = 0;
+        session->cursor_log_at = now;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * @brief Watch the driver's cursor stream and publish state for the control
+   * thread to send (cursor mode, phase 3).
+   *
+   * Runs on its own thread and its own capture fd, so a capture stall or
+   * reinit never freezes the cursor channel. The session token in the display
+   * registry authorizes this fd exactly like the capture loop's.
+   */
+  void cursorWatcherThread(session_t *session) {
+    // Sessions that name their display (multi-output, isolated) carry it on
+    // the session; the process-created single-display path does not write one
+    // back, so fall back to the registry's first active Hermes-KMS output.
+    std::string display_name = session->display_name;
+    if (display_name.empty()) {
+      display_name = VDISPLAY::findActiveHermesKmsDisplay();
+    }
+    if (display_name.empty()) {
+      BOOST_LOG(warning) << "[cursor] No Hermes-KMS display to watch; the cursor stays burned into video"sv;
+      return;  // cursor_burned_in stays true
+    }
+
+    int fd = VDISPLAY::hermesKmsOpenCapture(display_name);
+    if (fd < 0) {
+      BOOST_LOG(warning) << "[cursor] No Hermes-KMS cursor channel for ["sv << display_name
+                         << "]; the cursor stays burned into video"sv;
+      return;  // cursor_burned_in stays true
+    }
+    BOOST_LOG(info) << "[cursor] Watching cursor state on ["sv << display_name << ']';
+    auto fd_guard = util::fail_guard([&fd]() {
+      if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+      }
+    });
+
+    // The control cipher and the ENet peer come up with the session; draining
+    // starts once the session is running.
+    for (auto state = session->state.load(std::memory_order_acquire);
+         state == session::state_e::STARTING;
+         state = session->state.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(20ms);
+    }
+    if (session->state.load(std::memory_order_acquire) != session::state_e::RUNNING) {
+      return;  // stopped before it ran
+    }
+
+    std::uint64_t last_frame_sequence = 0;
+    std::uint64_t last_cursor_sequence = 0;
+    std::int32_t last_x = 0;
+    std::int32_t last_y = 0;
+    bool last_visible = false;
+    bool have_position = false;
+    bool have_visible = false;
+    bool first_state = true;
+
+    while (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+      VDISPLAY::HermesKmsUpdate update {};
+      if (!VDISPLAY::hermesKmsWaitUpdate(fd, last_frame_sequence, last_cursor_sequence, 200, update)) {
+        const int err = errno;
+        if (err == ETIMEDOUT || err == EAGAIN || err == EINTR) {
+          continue;  // idle; re-check the session state
+        }
+        BOOST_LOG(warning) << "[cursor] Cursor channel failed ("sv << std::strerror(err)
+                           << "); the cursor goes back into video"sv;
+        session->cursor_burned_in.store(true, std::memory_order_release);
+        return;
+      }
+      last_frame_sequence = update.frame_sequence;
+      if (!update.cursor_ready) {
+        continue;  // a frame moved; the cursor did not
+      }
+      last_cursor_sequence = update.cursor_sequence;
+
+      VDISPLAY::HermesKmsCursor cursor {};
+      if (!VDISPLAY::hermesKmsAcquireCursor(fd, false, cursor)) {
+        BOOST_LOG(warning) << "[cursor] Could not read cursor state ("sv << std::strerror(errno) << ')';
+        continue;
+      }
+
+      const bool visible = cursor.visible && display_cursor;
+      bool position_changed = false;
+      if (cursor.position_valid) {
+        position_changed = !have_position || cursor.position_x != last_x || cursor.position_y != last_y;
+        if (position_changed) {
+          last_x = cursor.position_x;
+          last_y = cursor.position_y;
+          have_position = true;
+        }
+      }
+      const bool visible_changed = !have_visible || visible != last_visible;
+      if (visible_changed) {
+        last_visible = visible;
+        have_visible = true;
+      }
+
+      if (!position_changed && !visible_changed) {
+        continue;
+      }
+
+      {
+        auto lg = session->cursor_out.lock();
+        session->cursor_out->sequence = cursor.sequence;
+        session->cursor_out->image_sequence = cursor.image_sequence;
+        session->cursor_out->x = cursor.position_x;
+        session->cursor_out->y = cursor.position_y;
+        session->cursor_out->visible = visible;
+        session->cursor_out->position_valid = cursor.position_valid;
+        // The captured output's dimensions, so the client can normalize the
+        // position against the very frame it is showing.
+        session->cursor_out->width = session->config.monitor.width;
+        session->cursor_out->height = session->config.monitor.height;
+        session->cursor_out->state_dirty = true;
+      }
+
+      if (first_state) {
+        first_state = false;
+        // The client gets its first state within a control-loop tick; from
+        // then on it draws the cursor itself, and the video stops carrying it.
+        session->cursor_burned_in.store(false, std::memory_order_release);
+        BOOST_LOG(info) << "[cursor] Cursor mode active: the client draws the host cursor"sv;
+      }
+    }
+  }
+
+  /**
    * @brief Tell a client its stream ended gracefully, and flush it out.
    *
    * Runs on the control thread, which owns the session's control cipher and
@@ -1586,6 +1894,9 @@ namespace stream {
     auto next_network_sample = std::chrono::steady_clock::now();
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      // Cursor mode (phase 3): true when a cursor state went out this pass,
+      // which keeps the loop spinning fast while the cursor moves.
+      bool cursor_pending = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1661,6 +1972,13 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            // Cursor mode (phase 3): publish the watcher's latest cursor
+            // state. The slot is latest-wins; sending here keeps the control
+            // cipher and the ENet peer on this thread.
+            if (session->cursor_mode_enabled && drain_cursor_state(session)) {
+              cursor_pending = true;
+            }
           }
 
           ++pos;
@@ -1673,7 +1991,11 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      // Cursor mode (phase 3): while cursor states are flowing, spin fast so
+      // the client's cursor tracks the host within a few milliseconds even
+      // when no client packet wakes the loop (a game warping the pointer
+      // without input traffic, say). Idle sessions keep the long poll.
+      server->iterate(cursor_pending ? 10ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -3012,6 +3334,11 @@ namespace stream {
 
       BOOST_LOG(debug) << "Waiting for video to end..."sv;
       session.videoThread.join();
+      if (session.cursorThread.joinable()) {
+        // The watcher leaves the RUNNING state within one wait tick (~200 ms).
+        BOOST_LOG(debug) << "Waiting for the cursor watcher to end..."sv;
+        session.cursorThread.join();
+      }
       BOOST_LOG(debug) << "Waiting for audio to end..."sv;
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
@@ -3149,6 +3476,9 @@ namespace stream {
 
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};
+      if (session.cursor_mode_enabled) {
+        session.cursorThread = std::thread {cursorWatcherThread, &session};
+      }
 
       session.state.store(state_e::RUNNING, std::memory_order_release);
 
@@ -3245,6 +3575,24 @@ namespace stream {
       if (!launch_session.kwin_wayland_socket.empty()) {
         session->config.monitor.display_name = "kwin:" + launch_session.kwin_wayland_socket;
       }
+
+      // Cursor mode (phase 3): the client offered to draw the host cursor, or
+      // the config forces it. It needs the Hermes-KMS capture path — the
+      // driver exports cursor state per output — so KWin-screencast sessions
+      // and other backends keep burning the cursor into video. The session
+      // need not carry the display name (the process-created single-display
+      // path does not write one back); the watcher resolves it from the
+      // registry and falls back (cursor stays burned in) if it cannot open a
+      // channel.
+      session->cursor_mode_enabled =
+        (config.cursor_mode || config::video.cursor_mode) &&
+        config::video.virtual_display_backend == "hermes_kms" &&
+        launch_session.kwin_wayland_socket.empty();
+      if (session->cursor_mode_enabled) {
+        session->config.monitor.cursor_burned_in = &session->cursor_burned_in;
+        BOOST_LOG(info) << "[cursor] Cursor mode requested; the watcher will confirm the driver channel"sv;
+      }
+
       // Preserve the session-scoped marker for process-level cleanup decisions,
       // but move responsibility for releasing the output into session_t.
       launch_session.session_virtual_display_cleanup_pending = false;

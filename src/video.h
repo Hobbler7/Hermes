@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -87,6 +88,13 @@ namespace video {
     // cap. The VAAPI encoder hands it to the driver as max_frame_size so no
     // frame ever leaves without FEC parity — see fec_fit_data_packets().
     std::size_t fec_fit_bytes {};
+    // Cursor mode (phase 3): the session's "burn the cursor into video" flag.
+    // Starts true; the cursor watcher drops it once the client draws the
+    // cursor itself, and capture stops compositing it. Null for every legacy
+    // and shared-display session, which keep using the global display_cursor.
+    // Owned by the session; read by the capture thread, which only runs while
+    // the session lives.
+    std::atomic<bool> *cursor_burned_in {nullptr};
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

@@ -50,6 +50,11 @@ namespace stream {
 
     /// The source the client's microphone plays into; empty for none.
     std::string mic_source;
+
+    /// Cursor mode (phase 3): the client offered to draw the host cursor
+    /// itself (x-hermes-video[0].cursorMode on ANNOUNCE). The session still
+    /// decides — it needs the Hermes-KMS capture path.
+    bool cursor_mode {false};
   };
 
   namespace session {

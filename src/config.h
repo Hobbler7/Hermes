@@ -78,6 +78,10 @@ namespace config {
     std::string hermes_kms_detached_drm_launcher;
     bool hermes_kms_plasma_gpu_pairing;  // Plasma's own KWin through hermes-kms-kwin --session
     std::string isolation_method;
+    // Cursor mode (phase 3): force "the client draws the host cursor" for
+    // Hermes-KMS sessions even when the client didn't offer it. Testing and
+    // rollout knob; clients negotiate per session via ANNOUNCE.
+    bool cursor_mode;
 
     struct dd_t {
       struct workarounds_t {
