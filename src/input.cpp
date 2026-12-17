@@ -1336,7 +1336,7 @@ namespace input {
       if (platf::BACK & bf_new) {
         // Don't emulate home button if timeout < 0
         if (config::input.back_button_timeout >= 0ms) {
-          auto f = [input, controller = packet->controllerNumber]() {
+          auto press_home = [input, controller = packet->controllerNumber]() {
             auto &gamepad = input->gamepads[controller];
 
             auto &state = gamepad.gamepad_state;
@@ -1350,17 +1350,29 @@ namespace input {
             state.buttonFlags |= platf::HOME;
             platf::gamepad_update(*input->platform_input, gamepad.id, state);
 
-            // Sleep for a short time to allow the input to be detected
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // Release Home after a short delay so the app detects the press.
+            // This is scheduled as a second task rather than slept on: the
+            // task pool has one thread, and sleeping here froze every other
+            // input class for the whole delay. The release stays cancellable
+            // through back_timeout_id, which the sleeping version could not
+            // offer once its task was already running. A gamepad packet that
+            // arrives inside the window retires the emulation by writing the
+            // client's own state (no HOME bit) -- the same outcome the cancel
+            // path produces, at the cost of a shorter Home press.
+            auto release_home = [input, controller]() {
+              auto &gamepad = input->gamepads[controller];
+              auto &state = gamepad.gamepad_state;
 
-            // Release Home button
-            state.buttonFlags &= ~platf::HOME;
-            platf::gamepad_update(*input->platform_input, gamepad.id, state);
+              state.buttonFlags &= ~platf::HOME;
+              platf::gamepad_update(*input->platform_input, gamepad.id, state);
 
-            gamepad.back_timeout_id = nullptr;
+              gamepad.back_timeout_id = nullptr;
+            };
+
+            gamepad.back_timeout_id = task_pool.pushDelayed(std::move(release_home), std::chrono::milliseconds(100)).task_id;
           };
 
-          gamepad.back_timeout_id = task_pool.pushDelayed(std::move(f), config::input.back_button_timeout).task_id;
+          gamepad.back_timeout_id = task_pool.pushDelayed(std::move(press_home), config::input.back_button_timeout).task_id;
         }
       } else if (gamepad.back_timeout_id) {
         task_pool.cancel(gamepad.back_timeout_id);
