@@ -1890,7 +1890,7 @@ An app on the <code>default</code> method with an explicit
   <tbody>
     <tr>
         <td>Description</td>
-        <td colSpan={2}>Send the host cursor's position and visibility to the client as its own control stream, so the client draws the cursor itself instead of the cursor being burned into the video. Tested with Hermes-KMS capture; clients that do not understand the cursor-state message ignore it and keep showing the burned-in cursor.</td>
+        <td colSpan={2}>Send the host cursor's position and visibility to the client as its own control stream, so the client draws the cursor itself instead of the cursor being burned into the video. Tested with Hermes-KMS capture; clients that do not understand the cursor-state message ignore it and keep showing the burned-in cursor. This setting is the default for clients that express no cursor preference (e.g. Moonlight); a client that sends an explicit preference (Hestia does) always wins.</td>
     </tr>
     <tr>
         <td>Default</td>

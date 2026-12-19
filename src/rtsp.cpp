@@ -1302,7 +1302,9 @@ namespace rtsp_stream {
     args.try_emplace("x-hermes-video[0].hdr10plus"sv, "0"sv);
     args.try_emplace("x-hermes-video[0].av1Hdr10Plus"sv, "0"sv);
     args.try_emplace("x-hermes-video[0].dolbyVision81"sv, "0"sv);
-    args.try_emplace("x-hermes-video[0].cursorMode"sv, "0"sv);
+    // x-hermes-video[0].cursorMode is intentionally NOT defaulted here: its
+    // presence is the client's expressed preference, its absence means "no
+    // preference" (see the tri-state parse below).
     args.try_emplace("x-nv-aqos.packetDuration"sv, "5"sv);
     args.try_emplace("x-nv-general.useReliableUdp"sv, "1"sv);
     args.try_emplace("x-nv-vqos[0].fec.minRequiredFecPackets"sv, "0"sv);
@@ -1369,10 +1371,14 @@ namespace rtsp_stream {
       config.monitor.videoFormat = util::from_view(args.at("x-nv-vqos[0].bitStreamFormat"sv));
       config.monitor.dynamicRange = util::from_view(args.at("x-nv-video[0].dynamicRangeMode"sv));
       config.monitor.chromaSamplingType = util::from_view(args.at("x-ss-video[0].chromaSamplingType"sv));
-      // Cursor mode (phase 3): "1" when the client draws the host cursor
-      // itself from cursor-state messages instead of having it burned into
-      // video. Needs the Hermes-KMS capture path; the session decides.
-      config.cursor_mode = args.at("x-hermes-video[0].cursorMode"sv) == "1"sv;
+      // Cursor mode (phase 3): the client's preference for who draws the host
+      // cursor. "1": the client draws it from cursor-state messages; "0": the
+      // host burns it into the video. Absent: the client expressed no
+      // preference, so the session falls back to the host's global default.
+      // Client mode needs the Hermes-KMS capture path; the session decides.
+      if (args.contains("x-hermes-video[0].cursorMode"sv)) {
+        config.cursor_mode = args.at("x-hermes-video[0].cursorMode"sv) == "1"sv;
+      }
 #if defined(__linux__) && defined(HERMES_BUILD_VAAPI)
       config.monitor.hevc_hdr10plus = can_request_hevc_hdr10plus(session) &&
                                      config.monitor.videoFormat == 1 && config.monitor.dynamicRange == 1 &&

@@ -3576,16 +3576,18 @@ namespace stream {
         session->config.monitor.display_name = "kwin:" + launch_session.kwin_wayland_socket;
       }
 
-      // Cursor mode (phase 3): the client offered to draw the host cursor, or
-      // the config forces it. It needs the Hermes-KMS capture path — the
-      // driver exports cursor state per output — so KWin-screencast sessions
-      // and other backends keep burning the cursor into video. The session
-      // need not carry the display name (the process-created single-display
-      // path does not write one back); the watcher resolves it from the
-      // registry and falls back (cursor stays burned in) if it cannot open a
-      // channel.
+      // Cursor mode (phase 3): the client's explicit preference for who draws
+      // the host cursor wins; a client that expressed none (Moonlight and
+      // other non-Hestia clients) falls back to the host's global default.
+      // Client mode needs the Hermes-KMS capture path — the driver exports
+      // cursor state per output — so KWin-screencast sessions and other
+      // backends keep burning the cursor into video. The session need not
+      // carry the display name (the process-created single-display path does
+      // not write one back); the watcher resolves it from the registry and
+      // falls back (cursor stays burned in) if it cannot open a channel.
+      const bool cursor_wanted = config.cursor_mode.value_or(config::video.cursor_mode);
       session->cursor_mode_enabled =
-        (config.cursor_mode || config::video.cursor_mode) &&
+        cursor_wanted &&
         config::video.virtual_display_backend == "hermes_kms" &&
         launch_session.kwin_wayland_socket.empty();
       if (session->cursor_mode_enabled) {
