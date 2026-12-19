@@ -447,7 +447,11 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
                        // exposed in the UI/docs. Remove from this list when the
                        // appliance-mode activation and its UI/docs land.
     "vaapi_async_depth",  // VAAPI tuning set in hermes.conf only; the web UI is
-    "vaapi_min_slices"    // deliberately left at its upstream layout.
+    "vaapi_min_slices",   // deliberately left at its upstream layout.
+    "vaapi_frame_size_cap"  // VBV-fit frame cap derived from the negotiated FEC
+                            // packet size; hermes.conf-only tuning like the two
+                            // above (it is documented in configuration.md, but
+                            // intentionally has no web UI control or locale entry).
   };
 
   std::vector<std::string> missingFromFiles;

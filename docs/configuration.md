@@ -1884,6 +1884,25 @@ An app on the <code>default</code> method with an explicit
   </tbody>
 </table>
 
+### cursor_mode
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>Send the host cursor's position and visibility to the client as its own control stream, so the client draws the cursor itself instead of the cursor being burned into the video. Tested with Hermes-KMS capture; clients that do not understand the cursor-state message ignore it and keep showing the burned-in cursor.</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`disabled`</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`cursor_mode = enabled`</td>
+    </tr>
+  </tbody>
+</table>
+
 ### fallback_mode
 
 <table>
