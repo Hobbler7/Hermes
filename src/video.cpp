@@ -2967,7 +2967,10 @@ namespace video {
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
-    config_t config,
+    // By reference: the loop writes an adaptive-bitrate recommendation into
+    // config.bitrate before restarting, and the caller's config (the
+    // session's copy, living as long as the capture thread) must see it.
+    config_t &config,
     std::shared_ptr<platf::display_t> disp,
     std::unique_ptr<platf::encode_device_t> encode_device,
     safe::signal_t &reinit_event,
@@ -3063,6 +3066,26 @@ namespace video {
       // the blank dummy frame just to let Moonlight know that we're alive.
       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
         break;
+      }
+
+      // Adaptive bitrate: the control thread leaves the client's recommended
+      // rate here. Write it into the config we encode with and restart — rate
+      // control is latched when the encoder opens, so the only way to change
+      // it mid-session is to rebuild the encoder. The caller's config (held by
+      // reference) carries the new rate into the restarted encode_run, and the
+      // keyframe request the control thread raised alongside the recommendation
+      // is still pending for the fresh session to pick up.
+      //
+      // Only this async path is covered: a session on the sync encode path
+      // keeps its setup-time rate until it restarts.
+      if (config.bitrate_update_kbps) {
+        const auto recommended = config.bitrate_update_kbps->exchange(0, std::memory_order_acq_rel);
+        if (recommended) {
+          BOOST_LOG(info) << "Applying the client's recommended bitrate of "sv << recommended
+                          << " kbps; restarting the encoder"sv;
+          config.bitrate = static_cast<int>(recommended);
+          break;
+        }
       }
 
       bool requested_idr_frame = false;

@@ -83,6 +83,7 @@ import hermes.client_link_monitor;
 #define IDX_INPUT_ECHO 19
 #define IDX_INPUT_ECHO_REPLY 20
 #define IDX_CURSOR_STATE 21
+#define IDX_BITRATE_RECOMMEND 22
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -107,6 +108,7 @@ static const short packetTypes[] = {
   0x5504,  // Input echo request (Hermes P8 input-latency instrumentation)
   0x5505,  // Input echo reply (Hermes P8 input-latency instrumentation)
   0x5506,  // Cursor state (Hermes cursor mode, phase 3)
+  0x5507,  // Bitrate recommendation (Hermes adaptive bitrate)
 };
 
 namespace asio = boost::asio;
@@ -596,6 +598,14 @@ namespace stream {
     /// Parity percentage for the next frame, from what the client reported losing.
     adaptive_fec_t adaptive_fec;
 
+    /// Adaptive bitrate: the client's latest recommended wire rate, in kbps,
+    /// 0 meaning "none pending". The control thread stores recommendations
+    /// here; the encoding loop picks one up, writes it into the config it
+    /// encodes with, and restarts the encoder so the new rate control takes
+    /// effect (a keyframe follows). Latest-wins: an unread recommendation is
+    /// superseded by the next one.
+    std::atomic<std::uint32_t> bitrate_update {0};
+
     /// Cursor mode (phase 3): the client draws the host cursor from state
     /// messages. The watcher drops cursor_burned_in once the client has its
     /// first state; the capture loop ANDs it with display_cursor.
@@ -831,6 +841,28 @@ namespace stream {
     loss_stats_t stats;
     std::memcpy(&stats, payload.data(), sizeof(stats));
     return stats;
+  }
+
+  /**
+   * @brief Read the recommended bitrate of an IDX_BITRATE_RECOMMEND payload.
+   * @return The recommended wire rate in kbps, or `std::nullopt` when fewer
+   *         bytes arrived or the value is zero (nothing to apply).
+   *
+   * The wire format is little-endian; the value is copied as a native integer
+   * like the other control payloads (parse_loss_stats), and every host Hermes
+   * runs on is little-endian.
+   */
+  std::optional<std::uint32_t> parse_bitrate_recommendation(std::string_view payload) {
+    if (payload.size() < sizeof(std::uint32_t)) {
+      return std::nullopt;
+    }
+
+    std::uint32_t kbps;
+    std::memcpy(&kbps, payload.data(), sizeof(kbps));
+    if (kbps == 0) {
+      return std::nullopt;
+    }
+    return kbps;
   }
 
   /**
@@ -1706,6 +1738,43 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+    });
+
+    // Adaptive bitrate: the client's controller recommends a wire rate. The
+    // encoding loop picks it up and restarts the encoder with it (a keyframe
+    // follows); until then the session config carries the new rate so the
+    // broadcast thread's burst pacing and FEC budget size against it.
+    server->map(packetTypes[IDX_BITRATE_RECOMMEND], [&](session_t *session, const std::string_view &payload) {
+      const auto recommended = parse_bitrate_recommendation(payload);
+      if (!recommended) {
+        BOOST_LOG(warning) << "Control: bitrate recommendation shorter than its field"sv;
+        return;
+      }
+
+      // Clamp to the host's own ceiling, exactly like the bitrate requested at
+      // setup. The recommendation is a wire rate: the encoder applies it as-is
+      // (post-warp space) — the setup-time warp multiplication is not repeated.
+      auto kbps = static_cast<int>(*recommended);
+      if (config::video.max_bitrate > 0 && kbps > config::video.max_bitrate) {
+        BOOST_LOG(info) << "Clamping the client's recommended bitrate of "sv << kbps
+                        << " kbps to the host ceiling of "sv << config::video.max_bitrate << " kbps"sv;
+        kbps = config::video.max_bitrate;
+      }
+      if (kbps <= 0) {
+        return;  // Nothing sane to apply.
+      }
+
+      // Latest-wins: an unread recommendation is superseded by this one. The
+      // plain write to the session config races the broadcast thread's reads
+      // of it the way every other mid-session monitor update does; the value
+      // is a single aligned integer and the encoder restart re-applies it
+      // from the atomic, so the race is benign.
+      session->bitrate_update.store(static_cast<std::uint32_t>(kbps), std::memory_order_release);
+      session->config.monitor.bitrate = kbps;
+      // Resync the client at the new rate even if the restart races the
+      // encoder's own first keyframe.
+      session->video.idr_events->raise(true);
+      BOOST_LOG(info) << "Client recommends "sv << kbps << " kbps; applying at the encoder restart"sv;
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
@@ -3597,6 +3666,11 @@ namespace stream {
         session->config.monitor.cursor_burned_in = &session->cursor_burned_in;
         BOOST_LOG(info) << "[cursor] Cursor mode requested; the watcher will confirm the driver channel"sv;
       }
+
+      // Adaptive bitrate: hand the encoding loop the session's recommendation
+      // slot. Clients that never send a recommendation leave it at zero, and
+      // the encoder simply keeps the rate it was set up with.
+      session->config.monitor.bitrate_update_kbps = &session->bitrate_update;
 
       // Preserve the session-scoped marker for process-level cleanup decisions,
       // but move responsibility for releasing the output into session_t.
