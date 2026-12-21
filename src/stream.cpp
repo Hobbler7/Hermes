@@ -2418,13 +2418,16 @@ namespace stream {
         // socket in one burst. Pacing every frame turned out to cost latency
         // without reducing loss, so only frames that are a burst get paced:
         // ones many times the share of the bitrate they were allotted. Those
-        // are spread over a couple of frame intervals at a multiple of the
-        // session bitrate, which is what the link is expected to absorb.
+        // that kept parity are spread over a couple of frame intervals; the
+        // ones the packager left without parity (too large for the FEC
+        // blocks) are spread at the session-bitrate multiple instead — a
+        // wire-rate burst is what overruns the client's receive queue, and
+        // without parity a single lost packet drops the frame anyway.
         const auto frame_data_packets = (payload.size() + blocksize - 1) / blocksize;
         const auto frame_packets = frame_data_packets * (100 + fecPercentage) / 100;
         size_t ratecontrol_packets_in_1ms = paced_packets_in_1ms(
           session->config.monitor.bitrate, blocksize, config::stream.burst_pacing_multiplier,
-          frame_packets, session->config.monitor.framerate
+          frame_packets, session->config.monitor.framerate, fecPercentage
         );
 
         if (ratecontrol_packets_in_1ms == 0) {

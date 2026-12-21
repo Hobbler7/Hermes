@@ -2790,9 +2790,13 @@ A frame whose packets are more than twice its share of the session bitrate — a
 change, usually — is spread over a couple of frame intervals at this multiple of the session bitrate,
 instead of leaving as one burst at the wire rate. A burst is what overruns a queue on the path and
 loses packets, and a frame that large cannot be both spread and on time, so this trades a little
-latency for keeping the frame the frames after it depend on. Frames inside their share of the bitrate
-are sent as fast as the link allows: pacing the steady stream measured as pure latency and did not
-reduce loss. Set to `0` to send every frame as fast as the link allows.
+latency for keeping the frame the frames after it depend on. Frames too large for the protocol's FEC
+blocks to protect — the `Abnormally large encoded frame` case — are spread at this multiple and no
+faster: there a single lost packet drops the frame regardless of parity, so a wire-rate burst only
+guarantees the loss; the spread is still bounded so the frame arrives before the client gives up on
+it (~150 ms). Frames inside their share of the bitrate are sent as fast as the link allows: pacing
+the steady stream measured as pure latency and did not reduce loss. Set to `0` to send every frame
+as fast as the link allows.
 
 :::note
 

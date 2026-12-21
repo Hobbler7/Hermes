@@ -2309,6 +2309,9 @@ namespace video {
       }
       ctx->width = config.width;
       ctx->height = config.height;
+      BOOST_LOG(warning) << "[RES-DEBUG] encode ctx: config=" << config.width << 'x' << config.height
+                         << " capture(disp)=" << width << 'x' << height
+                         << " encoder=" << video_format.name;
       if (vulkan_encoder && ((ctx->width & 1) || (ctx->height & 1))) {
         BOOST_LOG(error) << "Vulkan Video requires even dimensions for 4:2:0 encoding."sv;
         return nullptr;

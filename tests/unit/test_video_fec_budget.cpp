@@ -10,6 +10,7 @@ using stream::burst_packets_in_1ms;
 using stream::frame_budget_packets;
 using stream::max_oversize_spread_intervals;
 using stream::paced_packets_in_1ms;
+using stream::unparitized_frame_deadline_ms;
 using stream::fec_fit_data_packets;
 using stream::large_frame_fec_percentage;
 using stream::max_fec_block_shards;
@@ -93,23 +94,50 @@ TEST(VideoFecBudget, FrameBudgetIsTheBitratesSharePerFrame) {
 TEST(VideoFecBudget, OnlyBurstFramesArePaced) {
   // A frame inside two times its budget leaves at the wire rate; pacing the
   // steady stream measured as pure latency.
-  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 120, 60), 0);
-  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 240, 60), 0);
+  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 120, 60, 5), 0);
+  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 240, 60, 5), 0);
   // No bitrate, or the knob's 0 value, means no pacing either.
-  EXPECT_EQ(paced_packets_in_1ms(0, 1040, 3, 1000, 60), 0);
-  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 0, 1000, 60), 0);
+  EXPECT_EQ(paced_packets_in_1ms(0, 1040, 3, 1000, 60, 5), 0);
+  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 0, 1000, 60, 5), 0);
+  // The same holds without parity: the threshold is about being a burst, not
+  // about protection.
+  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 240, 60, 0), 0);
 }
 
 TEST(VideoFecBudget, BurstFrameIsSpreadOverTwoFrameIntervals) {
   // A 1000 packet key frame at this bitrate is 8 times its budget, so it is
   // spread over the 2 intervals the cap allows: 1000 packets over 33 ms.
-  const auto rate = paced_packets_in_1ms(60000, 1040, 3, 1000, 60);
+  const auto rate = paced_packets_in_1ms(60000, 1040, 3, 1000, 60, 5);
   EXPECT_EQ(rate, 30);
   EXPECT_GE(rate * 1000 * max_oversize_spread_intervals / 60, 1000u);
   // A frame just over the threshold is paced at the bitrate multiple instead,
   // because draining it inside two intervals is already faster than that.
-  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 300, 60), 21);
+  EXPECT_EQ(paced_packets_in_1ms(60000, 1040, 3, 300, 60, 5), 21);
   // Under any choice the paced rate stays under the old wire ceiling, which is
   // the whole point: the burst no longer leaves as one wall of packets.
   EXPECT_LT(rate, (std::size_t) (1000000000LL * 80 / 100 / 1000 / 1040 / 8));
+}
+
+TEST(VideoFecBudget, UnparitizedBurstIsSpreadAtTheLinkRate) {
+  // Real session numbers: 74988 kbps, 1392-byte packets, 3x multiplier — the
+  // link-absorption rate is 20 packets/ms. A frame the packager left without
+  // parity dies from one lost packet no matter what, so a wire-rate burst is
+  // pure downside: it overruns the client's receive queue and loses packets
+  // that nothing can repair.
+  //
+  // The 1682 KiB overshoot of 2026-12-19 (1224 packets) used to be paced at
+  // the two-interval rate, 37 packets/ms — above what the client's 2 MiB
+  // queue absorbs; the client lost 118 of its packets and the frame died.
+  // It now leaves at the link rate: ~61 ms, queue-safe.
+  EXPECT_EQ(paced_packets_in_1ms(74988, 1392, 3, 1224, 60, 0), 20);
+  // The 4016 KiB overshoot (2922 packets) used to leave at ~wire rate
+  // (88 packets/ms). It now drains inside the 150 ms deadline at 20.
+  EXPECT_EQ(paced_packets_in_1ms(74988, 1392, 3, 2922, 60, 0), 20);
+  EXPECT_LE((2922 + 20 - 1) / 20, unparitized_frame_deadline_ms);
+  // A frame too large even for that at the link rate is paced at exactly the
+  // deadline rate, never slower: 6000 packets in 150 ms is 40 packets/ms.
+  EXPECT_EQ(paced_packets_in_1ms(74988, 1392, 3, 6000, 60, 0), 40);
+  // With parity the old tradeoff stands — the two-interval rate when it is
+  // the faster of the two, because FEC repairs what the burst loses.
+  EXPECT_EQ(paced_packets_in_1ms(74988, 1392, 3, 2922, 60, 1), 88);
 }

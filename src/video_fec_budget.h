@@ -124,25 +124,59 @@ namespace stream {
   constexpr std::size_t max_oversize_spread_intervals = 2;
 
   /**
+   * The deadline, in milliseconds, by which a frame that carries no parity
+   * must have arrived.
+   *
+   * Such a frame dies from a single lost packet, and a wire-rate burst is
+   * what overruns the client's receive queue and loses the packets, so it is
+   * spread instead — but the client starts asking for a key frame again about
+   * 200 ms after a loss (its IDR retry floor), and a frame still trickling in
+   * past that point is a frame the client has moved on from. 150 ms keeps the
+   * spread inside that horizon with room to spare.
+   */
+  constexpr std::size_t unparitized_frame_deadline_ms = 150;
+
+  /**
    * The rate to pace one frame at, in packets per millisecond.
    *
    * Ordinary frames are not paced at all: measured against a wire-rate cap,
    * pacing them cost about 2 ms of end-to-end latency and changed nothing,
    * because the frames that get lost are the bursts, not the steady stream.
    *
-   * A frame many times its budget is a burst, and it cannot be both spread
-   * and on time, so it gets the slower of two rates: the rate that drains it
-   * within `max_oversize_spread_intervals` frame intervals, which keeps the
-   * backlog bounded, and a multiple of the session bitrate, which is what the
-   * link is expected to absorb. Spreading further than that would push a key
-   * frame past the point where the frames waiting on it give up and ask again.
+   * A frame many times its budget is a burst, and how it is paced depends on
+   * whether it carries parity:
    *
+   * - With parity, FEC repairs the odd lost packet, so the frame gets the
+   *   faster of two rates: the one that drains it within
+   *   `max_oversize_spread_intervals` frame intervals, which keeps the
+   *   backlog bounded, and a multiple of the session bitrate.
+   * - Without parity — the frames too large for the protocol's FEC blocks —
+   *   one lost packet drops the frame no matter what, and spreading it past
+   *   the point of no return would trade a survivable late frame for a dead
+   *   one. It gets the slower rate instead: a multiple of the session
+   *   bitrate, which is what the link and the client's receive queue are
+   *   expected to absorb, never so slow that the frame arrives after
+   *   `unparitized_frame_deadline_ms`. The broadcast thread sends each frame
+   *   contiguously before the next one starts, so the client's assembler
+   *   waits for the whole spread rather than declaring it lost.
+   *
+   * @param fec_percentage The percentage this frame actually leaves with,
+   *        after the packager's reduction for oversized frames; 0 means no
+   *        parity fits and one lost packet drops the frame.
    * @return Packets per millisecond, or 0 for no cap.
    */
-  constexpr std::size_t paced_packets_in_1ms(std::size_t bitrate_kbps, std::size_t blocksize, int multiplier, std::size_t frame_packets, int framerate) {
+  constexpr std::size_t paced_packets_in_1ms(std::size_t bitrate_kbps, std::size_t blocksize, int multiplier, std::size_t frame_packets, int framerate, int fec_percentage) {
     const auto budget = frame_budget_packets(bitrate_kbps, blocksize, framerate);
     if (budget == 0 || multiplier <= 0 || frame_packets <= oversize_frame_factor * budget) {
       return 0;
+    }
+
+    const auto paced = burst_packets_in_1ms(bitrate_kbps, blocksize, multiplier);
+
+    if (fec_percentage <= 0) {
+      // Rounded up: a truncated rate arrives a hair late every time.
+      const auto deadline_rate = (frame_packets + unparitized_frame_deadline_ms - 1) / unparitized_frame_deadline_ms;
+      return std::max(paced, deadline_rate);
     }
 
     //  packets   budget    frame intervals this
@@ -151,7 +185,6 @@ namespace stream {
 
     // Rounded up: a truncated rate arrives a hair late every time.
     const auto spread_rate = (frame_packets * static_cast<std::size_t>(framerate) + 1000 * intervals - 1) / (1000 * intervals);
-    const auto paced = burst_packets_in_1ms(bitrate_kbps, blocksize, multiplier);
     return std::max(spread_rate, paced);
   }
 
