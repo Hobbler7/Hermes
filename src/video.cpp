@@ -1669,23 +1669,6 @@ namespace video {
       // Cursor mode debug (temporary): report the capture cursor decision once
       // a second so an on-device run shows which context front() is, whether
       // the burned-in pointer is present, and what it reads.
-      // burned_in: -1 = no pointer, 1 = cursor stays in video, 0 = client draws.
-      {
-        static thread_local std::chrono::steady_clock::time_point last_log {};
-        const auto now = std::chrono::steady_clock::now();
-        if (last_log.time_since_epoch().count() == 0 || now - last_log >= std::chrono::seconds(1)) {
-          last_log = now;
-          const auto *ptr = capture_ctxs.empty() ? nullptr : capture_ctxs.front().config.cursor_burned_in;
-          const int burned = ptr == nullptr ? -1 : (ptr->load(std::memory_order_relaxed) ? 1 : 0);
-          BOOST_LOG(info) << "[cursor-cap] ctxs="sv << capture_ctxs.size()
-                          << " ptr="sv << (ptr != nullptr ? "set" : "null")
-                          << " burned_in="sv << burned
-                          << " display_cursor="sv << display_cursor
-                          << " cursor_requested="sv << cursor_requested
-                          << " front_display=["sv << (capture_ctxs.empty() ? "?"sv : capture_ctxs.front().config.display_name) << ']';
-        }
-      }
-
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &cursor_requested);
 
       if (artificial_reinit && status != platf::capture_e::error) {
@@ -2309,9 +2292,6 @@ namespace video {
       }
       ctx->width = config.width;
       ctx->height = config.height;
-      BOOST_LOG(warning) << "[RES-DEBUG] encode ctx: config=" << config.width << 'x' << config.height
-                         << " capture(disp)=" << width << 'x' << height
-                         << " encoder=" << video_format.name;
       if (vulkan_encoder && ((ctx->width & 1) || (ctx->height & 1))) {
         BOOST_LOG(error) << "Vulkan Video requires even dimensions for 4:2:0 encoding."sv;
         return nullptr;
@@ -3615,12 +3595,6 @@ namespace video {
       BOOST_LOG(error) << "Session-scoped multi-output capture requires a parallel encoder pipeline."sv;
       return;
     }
-    // Cursor mode debug (temporary): which capture path the session takes and
-    // whether the burned-in pointer rode in with the config.
-    BOOST_LOG(info) << "[cursor-cap] capture path: "sv
-                    << (config.videoFormat == PYROWAVE_VIDEO_FORMAT || (chosen_encoder->flags & PARALLEL_ENCODING) ? "async" : "SYNC")
-                    << " burned_in_ptr="sv << (config.cursor_burned_in != nullptr ? "set" : "null")
-                    << " display_name=["sv << config.display_name << ']';
     if (config.videoFormat == PYROWAVE_VIDEO_FORMAT || (chosen_encoder->flags & PARALLEL_ENCODING)) {
       capture_async(std::move(mail), config, channel_data);
     } else {

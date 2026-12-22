@@ -412,9 +412,6 @@ namespace va {
       }
 
       auto sws_opt = egl::sws_t::make(width, height, frame_width, frame_height, hw_frames_ctx->sw_format);
-      BOOST_LOG(warning) << "[RES-DEBUG] vaapi set_frame: sws in(device)=" << width << 'x' << height
-                         << " out(frame/ctx)=" << frame_width << 'x' << frame_height
-                         << " hw_frames=" << hw_frames_ctx->width << 'x' << hw_frames_ctx->height;
       if (!sws_opt) {
         return -1;
       }
