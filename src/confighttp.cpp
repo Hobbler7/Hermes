@@ -2134,9 +2134,13 @@ namespace confighttp {
     }
 
     const auto &stream = request["stream"];
+    // bitrate_kbps accepts 0: it is the client's adaptive-bitrate marker. The
+    // prepare data never carries the rate (nothing below reads this field);
+    // the stream announces its effective rate later over the control channel.
     if (!hestia_has_exact_keys(stream, stream_keys) || !hestia_is_positive_integer(stream["requested_width"]) ||
         !hestia_is_positive_integer(stream["requested_height"]) || !hestia_is_positive_integer(stream["requested_fps"]) ||
-        !hestia_is_one_of(stream["codec"], {"h264", "hevc", "av1", "pyrowave"}) || !hestia_is_positive_integer(stream["bitrate_kbps"]) ||
+        !hestia_is_one_of(stream["codec"], {"h264", "hevc", "av1", "pyrowave"}) ||
+        !(stream["bitrate_kbps"].is_number_integer() && stream["bitrate_kbps"].get<int>() >= 0) ||
         !hestia_is_one_of(stream["hdr_mode"], {"sdr", "hdr"}) || !hestia_is_positive_integer(stream["scale_factor"])) {
       error = "Invalid stream object";
       return false;
