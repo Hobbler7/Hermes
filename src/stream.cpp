@@ -56,6 +56,7 @@ extern "C" {
 #include "utility.h"
 #include "video_fec_budget.h"
 #include "video_loss_monitor.h"
+#include "video_rate_control.h"
 #ifdef HERMES_BUILD_WEBTRANSPORT
   #include "webtransport_listener.h"
 #endif
@@ -598,13 +599,17 @@ namespace stream {
     /// Parity percentage for the next frame, from what the client reported losing.
     adaptive_fec_t adaptive_fec;
 
-    /// Adaptive bitrate: the client's latest recommended wire rate, in kbps,
-    /// 0 meaning "none pending". The control thread stores recommendations
-    /// here; the encoding loop picks one up, writes it into the config it
-    /// encodes with, and restarts the encoder so the new rate control takes
-    /// effect (a keyframe follows). Latest-wins: an unread recommendation is
-    /// superseded by the next one.
-    std::atomic<std::uint32_t> bitrate_update {0};
+    /// Adaptive bitrate: the control thread asks the encoding loop for the
+    /// encoder rate a client's recommendation works out to; the encoding loop
+    /// restarts the encoder at it and publishes what is in effect, which the
+    /// broadcast thread paces by. config.monitor.bitrate stays the setup rate.
+    video::bitrate_link_t bitrate;
+    /// The encoder rate whose first keyframe the broadcast thread reported.
+    /// Broadcast thread only.
+    int bitrate_keyframe_kbps {0};
+    /// Logs once that this session's encoder ignores recommendations.
+    /// Control thread only.
+    bool bitrate_ignored_logged {false};
 
     /// Cursor mode (phase 3): the client draws the host cursor from state
     /// messages. The watcher drops cursor_burned_in once the client has its
@@ -1740,10 +1745,11 @@ namespace stream {
         << "---end stats---";
     });
 
-    // Adaptive bitrate: the client's controller recommends a wire rate. The
-    // encoding loop picks it up and restarts the encoder with it (a keyframe
-    // follows); until then the session config carries the new rate so the
-    // broadcast thread's burst pacing and FEC budget size against it.
+    // Adaptive bitrate: the client's controller recommends a wire rate. It
+    // goes through the budget session setup applies to a configured bitrate,
+    // and the encoding loop restarts the encoder at the result (a keyframe
+    // follows). The session config keeps the setup rate; the broadcast
+    // thread paces by the rate the encoder applied.
     server->map(packetTypes[IDX_BITRATE_RECOMMEND], [&](session_t *session, const std::string_view &payload) {
       const auto recommended = parse_bitrate_recommendation(payload);
       if (!recommended) {
@@ -1751,30 +1757,41 @@ namespace stream {
         return;
       }
 
-      // Clamp to the host's own ceiling, exactly like the bitrate requested at
-      // setup. The recommendation is a wire rate: the encoder applies it as-is
-      // (post-warp space) — the setup-time warp multiplication is not repeated.
-      auto kbps = static_cast<int>(*recommended);
-      if (config::video.max_bitrate > 0 && kbps > config::video.max_bitrate) {
-        BOOST_LOG(info) << "Clamping the client's recommended bitrate of "sv << kbps
-                        << " kbps to the host ceiling of "sv << config::video.max_bitrate << " kbps"sv;
-        kbps = config::video.max_bitrate;
+      if (session->bitrate.fixed_rate.load(std::memory_order_acquire)) {
+        if (!session->bitrate_ignored_logged) {
+          session->bitrate_ignored_logged = true;
+          BOOST_LOG(info) << "This session's encoder cannot change its bitrate mid-session; "sv
+                          << "ignoring the client's recommendations"sv;
+        }
+        return;
       }
-      if (kbps <= 0) {
+
+      // Clamp to the host's own ceiling, like the bitrate requested at setup.
+      // The recommendation is a wire rate in post-warp space: the setup-time
+      // warp multiplication is not repeated.
+      std::int64_t wire_kbps = *recommended;
+      if (config::video.max_bitrate > 0 && wire_kbps > config::video.max_bitrate) {
+        BOOST_LOG(info) << "Clamping the client's recommended bitrate of "sv << wire_kbps
+                        << " kbps to the host ceiling of "sv << config::video.max_bitrate << " kbps"sv;
+        wire_kbps = config::video.max_bitrate;
+      }
+
+      const auto encoder_kbps = video::rate_control::clamp<int>(video::rate_control::encoder_budget_kbps(
+        wire_kbps,
+        config::stream.fec_percentage,
+        session->config.audio.channels,
+        session->config.audio.flags[audio::config_t::HIGH_QUALITY]
+      ));
+      if (encoder_kbps <= 0) {
         return;  // Nothing sane to apply.
       }
 
-      // Latest-wins: an unread recommendation is superseded by this one. The
-      // plain write to the session config races the broadcast thread's reads
-      // of it the way every other mid-session monitor update does; the value
-      // is a single aligned integer and the encoder restart re-applies it
-      // from the atomic, so the race is benign.
-      session->bitrate_update.store(static_cast<std::uint32_t>(kbps), std::memory_order_release);
-      session->config.monitor.bitrate = kbps;
-      // Resync the client at the new rate even if the restart races the
-      // encoder's own first keyframe.
-      session->video.idr_events->raise(true);
-      BOOST_LOG(info) << "Client recommends "sv << kbps << " kbps; applying at the encoder restart"sv;
+      // Latest-wins. The encoding loop drops a request for the rate it
+      // already runs at, so a repeated one costs no encoder restart.
+      if (session->bitrate.request(encoder_kbps)) {
+        BOOST_LOG(info) << "Client recommends "sv << wire_kbps << " kbps on the wire; the encoder will restart at "sv
+                        << encoder_kbps << " kbps"sv;
+      }
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
@@ -2494,8 +2511,21 @@ namespace stream {
         // without parity a single lost packet drops the frame anyway.
         const auto frame_data_packets = (payload.size() + blocksize - 1) / blocksize;
         const auto frame_packets = frame_data_packets * (100 + fecPercentage) / 100;
+        // The rate the encoder applied: the setup rate until an adaptive
+        // client's recommendation reached an encoder that accepted it.
+        const int bitrate_kbps = session->bitrate.applied_kbps.load(std::memory_order_acquire);
+        if (packet->is_idr() && bitrate_kbps != session->bitrate_keyframe_kbps) {
+          // The first keyframe after a bitrate change, against the share of
+          // the bitrate one frame gets: the peak the restart costs.
+          session->bitrate_keyframe_kbps = bitrate_kbps;
+          const auto frame_share_bytes =
+            std::max<std::int64_t>(1, std::int64_t {bitrate_kbps} * 1'000 / 8 / std::max(session->config.monitor.framerate, 1));
+          BOOST_LOG(info) << "First keyframe at "sv << bitrate_kbps << " kbps: "sv << payload.size() << " bytes, "sv
+                          << static_cast<double>(payload.size()) / static_cast<double>(frame_share_bytes)
+                          << " times a frame's share of the bitrate"sv;
+        }
         size_t ratecontrol_packets_in_1ms = paced_packets_in_1ms(
-          session->config.monitor.bitrate, blocksize, config::stream.burst_pacing_multiplier,
+          bitrate_kbps, blocksize, config::stream.burst_pacing_multiplier,
           frame_packets, session->config.monitor.framerate, fecPercentage
         );
 
@@ -2509,7 +2539,7 @@ namespace stream {
           BOOST_LOG(verbose) << "Pacing "sv << frame_packets << " packets over "sv
                              << std::chrono::duration_cast<std::chrono::microseconds>(spread_ms).count() / 1000.0
                              << " ms at "sv << ratecontrol_packets_in_1ms << " packets/ms ("sv
-                             << config::stream.burst_pacing_multiplier << "x the "sv << session->config.monitor.bitrate
+                             << config::stream.burst_pacing_multiplier << "x the "sv << bitrate_kbps
                              << " kbps stream bitrate)"sv;
         }
 
@@ -3667,10 +3697,12 @@ namespace stream {
         BOOST_LOG(info) << "[cursor] Cursor mode requested; the watcher will confirm the driver channel"sv;
       }
 
-      // Adaptive bitrate: hand the encoding loop the session's recommendation
-      // slot. Clients that never send a recommendation leave it at zero, and
-      // the encoder simply keeps the rate it was set up with.
-      session->config.monitor.bitrate_update_kbps = &session->bitrate_update;
+      // Adaptive bitrate: the encoding loop applies the client's
+      // recommendations through this link. Until one is applied, the rate in
+      // effect is the one the session was set up with.
+      session->bitrate.applied_kbps.store(session->config.monitor.bitrate, std::memory_order_relaxed);
+      session->bitrate_keyframe_kbps = session->config.monitor.bitrate;
+      session->config.monitor.bitrate_link = &session->bitrate;
 
       // Preserve the session-scoped marker for process-level cleanup decisions,
       // but move responsibility for releasing the output into session_t.

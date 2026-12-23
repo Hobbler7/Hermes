@@ -2965,7 +2965,26 @@ namespace video {
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
+      // Adaptive bitrate: an encoder that will not open at a recommended rate
+      // goes back to the rate in effect instead of failing the session at
+      // the new one.
+      if (config.bitrate_link) {
+        const int applied = config.bitrate_link->applied_kbps.load(std::memory_order_acquire);
+        if (applied > 0 && config.bitrate != applied) {
+          BOOST_LOG(warning) << "The encoder did not open at the recommended "sv << config.bitrate
+                             << " kbps; going back to "sv << applied << " kbps"sv;
+          config.bitrate = applied;
+          return std::nullopt;
+        }
+      }
       return 0ns;
+    }
+
+    // Adaptive bitrate: the rate is in effect once the encoder accepted it.
+    // The broadcast thread paces by it from now on.
+    const auto encoder_opened = std::chrono::steady_clock::now();
+    if (config.bitrate_link) {
+      config.bitrate_link->applied_kbps.store(config.bitrate, std::memory_order_release);
     }
 
     // Record the stream resolution so diagnostics can report the real output
@@ -3056,22 +3075,28 @@ namespace video {
         break;
       }
 
-      // Adaptive bitrate: the control thread leaves the client's recommended
-      // rate here. Write it into the config we encode with and restart — rate
-      // control is latched when the encoder opens, so the only way to change
-      // it mid-session is to rebuild the encoder. The caller's config (held by
-      // reference) carries the new rate into the restarted encode_run, and the
-      // keyframe request the control thread raised alongside the recommendation
-      // is still pending for the fresh session to pick up.
+      // Adaptive bitrate: the control thread leaves the encoder rate the
+      // client's recommendation asks for in the session's link. Write it into
+      // the config we encode with and restart: rate control is latched when
+      // the encoder opens, so the only way to change it mid-session is to
+      // rebuild the encoder. The caller's config (held by reference) carries
+      // the new rate into the restarted encode_run, which publishes it once
+      // the encoder accepted it. A request waits until this encoder has run
+      // for bitrate_link_t::RESTART_INTERVAL, so a client changing its mind
+      // quickly costs one restart, not one per message.
       //
       // Only this async path is covered: a session on the sync encode path
-      // keeps its setup-time rate until it restarts.
-      if (config.bitrate_update_kbps) {
-        const auto recommended = config.bitrate_update_kbps->exchange(0, std::memory_order_acq_rel);
-        if (recommended) {
-          BOOST_LOG(info) << "Applying the client's recommended bitrate of "sv << recommended
-                          << " kbps; restarting the encoder"sv;
-          config.bitrate = static_cast<int>(recommended);
+      // sets fixed_rate, and the control thread ignores its client's
+      // recommendations.
+      if (config.bitrate_link) {
+        const auto kbps = config.bitrate_link->take(config.bitrate, std::chrono::steady_clock::now() - encoder_opened);
+        if (kbps > 0) {
+          BOOST_LOG(info) << "Restarting the encoder at the client's recommended bitrate: "sv
+                          << config.bitrate << " -> "sv << kbps << " kbps"sv;
+          config.bitrate = kbps;
+          config.bitrate_link->restart_began = std::chrono::steady_clock::now();
+          // Resync the client at the new rate.
+          idr_events->raise(true);
           break;
         }
       }
@@ -3146,6 +3171,16 @@ namespace video {
         return run.worked_for();
       }
       run.encoded(picture);
+
+      // Adaptive bitrate: how long the restart left the client without a
+      // picture. The broadcast thread reports the size of the keyframe.
+      if (config.bitrate_link && config.bitrate_link->restart_began) {
+        const auto gap = std::chrono::steady_clock::now() - *config.bitrate_link->restart_began;
+        config.bitrate_link->restart_began.reset();
+        BOOST_LOG(info) << "Bitrate restart: the first picture at "sv << config.bitrate << " kbps came "sv
+                        << std::chrono::duration_cast<std::chrono::microseconds>(gap).count() / 1000.0
+                        << " ms after the last at the previous rate"sv;
+      }
 
       session->request_normal_frame();
     }
@@ -3632,6 +3667,12 @@ namespace video {
     if (config.videoFormat == PYROWAVE_VIDEO_FORMAT || (chosen_encoder->flags & PARALLEL_ENCODING)) {
       capture_async(std::move(mail), config, channel_data);
     } else {
+      // Adaptive bitrate: sessions here share one encoding loop, which does
+      // not restart a single encoder at another rate.
+      if (config.bitrate_link) {
+        config.bitrate_link->fixed_rate.store(true, std::memory_order_release);
+      }
+
       safe::signal_t join_event;
       // Evict the oldest packet on overflow, never a key frame unless the
       // queue holds nothing else (see queue_t::set_drop_oldest).

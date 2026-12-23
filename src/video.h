@@ -18,6 +18,7 @@
 #include "platform/common.h"
 #include "thread_safe.h"
 #include "video_colorspace.h"
+#include "video_session_links.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -95,14 +96,10 @@ namespace video {
     // Owned by the session; read by the capture thread, which only runs while
     // the session lives.
     std::atomic<bool> *cursor_burned_in {nullptr};
-    // Adaptive bitrate: the session's pending client-recommended rate, in
-    // kbps, 0 meaning "none pending". The control thread stores a
-    // recommendation here; the encoding loop picks it up, writes it into
-    // bitrate, and restarts the encoder so the new rate control takes effect
-    // (a keyframe follows). Owned by the session; read by the encode thread,
-    // which only runs while the session lives. Null for sessions that never
-    // wired it.
-    std::atomic<std::uint32_t> *bitrate_update_kbps {nullptr};
+    // Adaptive bitrate: the session's link to its encoding loop. Owned by the
+    // session; read by the encode thread, which only runs while the session
+    // lives. Null for sessions that never wired it.
+    bitrate_link_t *bitrate_link {nullptr};
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

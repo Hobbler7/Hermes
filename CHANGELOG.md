@@ -40,8 +40,9 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 - The host now applies a client's live bitrate recommendation
   mid-session: an adaptive client (Hestia's bitrate controller) can
   recommend a wire rate on the control stream; Hermes clamps it to the
-  session maximum, rebuilds the encoder at the new rate and asks for a
-  keyframe so the client resyncs there. Sessions from clients that never
+  host maximum, takes out the share of parity, audio and overhead like at
+  session setup, rebuilds the encoder at the new rate at most every two
+  seconds and asks for a keyframe so the client resyncs there. Sessions from clients that never
   recommend a rate behave exactly as before.
 - Oversized frames are paced instead of burst: a keyframe at a scene
   change, or a frame too large for the protocol's FEC blocks to protect,
