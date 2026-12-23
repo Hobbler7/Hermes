@@ -682,7 +682,7 @@
         "isolation_method_gamescope": "Gamescope with a virtual display",
         "isolation_method_kwin_virtual": "KWin virtual backend (virtual output and fake input)",
         "cursor_mode": "Cursor mode (client-drawn cursor)",
-        "cursor_mode_desc": "Send the host cursor's position and visibility to the client as its own control stream, so the client draws the cursor itself instead of the cursor being burned into the video. Tested with Hermes-KMS capture; clients that do not understand the cursor-state message ignore it and keep showing the burned-in cursor. This setting is the default for clients that express no cursor preference (e.g. Moonlight); a client that sends an explicit preference (Hestia does) always wins.",
+        "cursor_mode_desc": "Let a client that asks for it draw the host cursor itself: the host sends the cursor's position and visibility as their own control stream instead of burning the cursor into the video. Only clients that ask for it explicitly (Hestia does) get it, so Moonlight and other clients keep the cursor in the video. Needs Hermes-KMS capture. The cursor leaves the video only once the client was sent the cursor state, and comes back if the cursor channel fails or another client watching the same display needs it. Disabled, every client gets the cursor in the video, whatever it asks for.",
         "gamescope_backend": "Gamescope Backend",
         "gamescope_backend_desc": "Backend used when launching a desktop app through Gamescope. \"auto\" nests Gamescope in the current Wayland compositor; wayland/sdl/drm force a specific backend. Ignored in a standalone Gamescope session (SteamOS Game Mode), where the app runs directly.",
         "hermes_kms_session_compositor": "Session compositor",

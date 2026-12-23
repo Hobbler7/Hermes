@@ -34,9 +34,9 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 - Cursor mode (`cursor_mode`, off by default): the host cursor's position
   and visibility are sent to the client as their own control stream, so
   the client draws the cursor itself instead of it being burned into the
-  video. Clients that do not understand the cursor-state message ignore
-  it and keep showing the burned-in cursor; a client that expresses an
-  explicit cursor preference (Hestia does) wins over the host default.
+  video. It needs both sides: the setting on the host and a client that
+  asks for it (Hestia does). Every other client keeps the cursor in the
+  video, and so does everyone sharing a display with one of them.
 - The host now applies a client's live bitrate recommendation
   mid-session: an adaptive client (Hestia's bitrate controller) can
   recommend a wire rate on the control stream; Hermes clamps it to the

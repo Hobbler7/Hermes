@@ -55,8 +55,9 @@ namespace stream {
     /// cursor — true: the client draws it from cursor-state messages
     /// (x-hermes-video[0].cursorMode=1 on ANNOUNCE); false: the host burns it
     /// into the video (cursorMode=0); nullopt: the client expressed no
-    /// preference, so the session falls back to the host's global default.
-    /// The session still decides — client mode needs the Hermes-KMS path.
+    /// preference, and the cursor stays in the video. The session still
+    /// decides: client mode needs cursor_mode on the host and the Hermes-KMS
+    /// path.
     std::optional<bool> cursor_mode {std::nullopt};
   };
 

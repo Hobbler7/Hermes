@@ -1623,8 +1623,32 @@ namespace video {
     // Capture takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
+    // Cursor mode (phase 3): tell the cursor watcher of each session which
+    // display this capture serves, so it watches that output and no other.
+    // Doing so also tells it this capture honours its cursor flag.
+    auto publish_captured_display = [&capture_display_name](const capture_ctx_t &ctx) {
+      if (ctx.config.cursor_link) {
+        ctx.config.cursor_link->set_captured_display(capture_display_name);
+      }
+    };
+
+    // The cursor leaves the video only while every session this capture
+    // serves draws it itself. Re-evaluated after every frame: watchers drop
+    // and raise their flag, and sessions join and leave the capture.
+    bool cursor_requested = display_cursor;
+    auto update_cursor_requested = [&]() {
+      cursor_requested = update_cursor_in_video(display_cursor, capture_ctxs, [](const capture_ctx_t &ctx) {
+        return ctx.config.cursor_link.get();
+      });
+    };
+
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
+
+      // A reinit may have opened another display.
+      for (const auto &capture_ctx : capture_ctxs) {
+        publish_captured_display(capture_ctx);
+      }
 
       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
@@ -1647,7 +1671,11 @@ namespace video {
 
         while (capture_ctx_queue->peek()) {
           capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
+          publish_captured_display(capture_ctxs.back());
         }
+
+        // The capture reads this before its next frame.
+        update_cursor_requested();
 
         if (!session_scoped_display && switch_display_event->peek()) {
           artificial_reinit = true;
@@ -1657,19 +1685,7 @@ namespace video {
         return true;
       };
 
-      // Cursor mode (phase 3): a session whose client draws the cursor itself
-      // stops burning the cursor into video. The pointer rides in the config
-      // from the session; null (every legacy and shared-display session, and
-      // the sync path which cursor mode cannot reach) keeps the global
-      // display_cursor behaviour.
-      bool cursor_requested = display_cursor;
-      if (!capture_ctxs.empty() && capture_ctxs.front().config.cursor_burned_in != nullptr) {
-        cursor_requested = capture_ctxs.front().config.cursor_burned_in->load(std::memory_order_relaxed) && display_cursor;
-      }
-
-      // Cursor mode debug (temporary): report the capture cursor decision once
-      // a second so an on-device run shows which context front() is, whether
-      // the burned-in pointer is present, and what it reads.
+      update_cursor_requested();
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &cursor_requested);
 
       if (artificial_reinit && status != platf::capture_e::error) {

@@ -1126,19 +1126,6 @@ namespace VDISPLAY {
   std::vector<std::string> matchDisplay(const std::string &sMatch);
 
   /**
-   * @brief Name of the first active Hermes-KMS display in the registry.
-   *
-   * Cursor mode (phase 3) uses this when the session carries no display
-   * name: a host running the Hermes-KMS backend without multi-output creates
-   * its session display through the process path, which does not write the
-   * name back onto the launch session. With one session display per process
-   * the first active Hermes-KMS output is that display; hosts that name
-   * their displays per session (multi-output, isolated) never need this.
-   * @return The display name, or "" when none is active.
-   */
-  std::string findActiveHermesKmsDisplay();
-
-  /**
    * @brief Check if a display is an EVDI virtual display.
    * @param displayName The name of the display to check.
    * @return true if the display is an EVDI virtual display, false otherwise.

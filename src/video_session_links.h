@@ -7,7 +7,10 @@
 // standard includes
 #include <atomic>
 #include <chrono>
+#include <iterator>
+#include <mutex>
 #include <optional>
+#include <string>
 
 namespace video {
   /**
@@ -67,4 +70,92 @@ namespace video {
       return requested == current_kbps ? 0 : requested;
     }
   };
+
+  /**
+   * @brief Cursor mode: what a session shares with the capture that serves it.
+   *
+   * Shared ownership: the capture thread of a display outlives the sessions
+   * it serves, and reads this for every session it still holds.
+   */
+  struct cursor_link_t {
+    /// Whether this session needs the cursor composited into video. Starts
+    /// true; the cursor watcher drops it once the client is being sent the
+    /// cursor state, and raises it again when the cursor channel fails.
+    std::atomic<bool> burned_in {true};
+    /// Whether another session on the same capture keeps the cursor in the
+    /// video. This session's client must not draw a second one meanwhile.
+    /// Written by the capture (update_cursor_in_video).
+    std::atomic<bool> needed_by_others {false};
+
+    /**
+     * @brief Whether the client may draw the cursor now (control thread).
+     *
+     * A session that is only held back by others stops asking for the cursor
+     * itself. Otherwise two sessions that start together would each wait for
+     * the other one forever.
+     * @param channel_live Whether the watcher has a channel on the captured
+     *                     display. The caller keeps it from changing meanwhile.
+     */
+    bool client_may_draw(bool channel_live) {
+      if (!channel_live) {
+        return false;
+      }
+      if (!needed_by_others.load(std::memory_order_acquire)) {
+        return true;
+      }
+      burned_in.store(false, std::memory_order_release);
+      return false;
+    }
+
+    /// Record the display the capture opened for this session. Only capture
+    /// paths that honour burned_in call this, so the watcher of a session on
+    /// any other path never takes the cursor out of the video.
+    void set_captured_display(const std::string &name) {
+      std::lock_guard lock {mutex};
+      captured_display = name;
+    }
+
+    /// The display the capture opened for this session; empty until then.
+    std::string get_captured_display() const {
+      std::lock_guard lock {mutex};
+      return captured_display;
+    }
+
+  private:
+    mutable std::mutex mutex;
+    std::string captured_display;
+  };
+
+  /**
+   * @brief Decide whether a capture composites the cursor, and tell its sessions.
+   *
+   * The cursor leaves the video only when every session draws it itself. A
+   * session without a cursor link (a legacy client) or whose link still asks
+   * for it keeps the cursor in the video for all of them; the others learn it
+   * from needed_by_others.
+   * @param display_cursor The host's global cursor setting.
+   * @param sessions What the capture serves.
+   * @param link_of The cursor link of one of them, or null.
+   * @return Whether to composite the cursor.
+   */
+  template<typename Sessions, typename LinkOf>
+  bool update_cursor_in_video(bool display_cursor, const Sessions &sessions, LinkOf link_of) {
+    // Each burned_in is read once: a flag that changes in between must not
+    // make a session look like its own neighbour.
+    int needing = 0;
+    const cursor_link_t *last_needing = nullptr;
+    for (const auto &session : sessions) {
+      const cursor_link_t *link = link_of(session);
+      if (!link || link->burned_in.load(std::memory_order_acquire)) {
+        ++needing;
+        last_needing = link;
+      }
+    }
+    for (const auto &session : sessions) {
+      if (cursor_link_t *link = link_of(session)) {
+        link->needed_by_others.store(needing > 1 || (needing == 1 && last_needing != link), std::memory_order_release);
+      }
+    }
+    return display_cursor && (needing > 0 || std::empty(sessions));
+  }
 }  // namespace video

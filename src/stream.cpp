@@ -612,9 +612,10 @@ namespace stream {
     bool bitrate_ignored_logged {false};
 
     /// Cursor mode (phase 3): the client draws the host cursor from state
-    /// messages. The watcher drops cursor_burned_in once the client has its
-    /// first state; the capture loop ANDs it with display_cursor.
-    std::atomic<bool> cursor_burned_in {true};
+    /// messages. Shared with the capture serving the session, which keeps
+    /// the cursor in video while burned_in is set; the control thread drops
+    /// it once the first state went out to the client.
+    std::shared_ptr<video::cursor_link_t> cursor_link {std::make_shared<video::cursor_link_t>()};
     /// Set at session setup; the watcher thread only runs when true.
     bool cursor_mode_enabled {false};
     std::thread cursorThread;
@@ -632,16 +633,20 @@ namespace stream {
       bool state_dirty {false};
       std::int32_t width {0};   ///< Captured output width in pixels.
       std::int32_t height {0};  ///< Captured output height in pixels.
+      /// The watcher has a channel on the display the session's capture
+      /// opened. The cursor may leave the video only while this holds; the
+      /// watcher clears it, and burns the cursor back in, under the same lock
+      /// the control thread takes to drop it.
+      bool channel_live {false};
     };
     sync_util::sync_t<cursor_slot_t> cursor_out;
 
-    /// The newest state that went out, and when. The drain re-sends it once a
-    /// second while the mode is active even when nothing changed, so a still
-    /// cursor does not look like a dead channel to the client's stale overlay
-    /// timer; once the cursor is burned back into video the keepalive stops
-    /// and the client's timer takes over. Written and read on the control
-    /// thread only.
-    std::optional<cursor_slot_t> cursor_last_sent {};
+    /// Whether the client was last sent a state to draw, and when. While it
+    /// draws, the drain re-sends the newest state once a second even when
+    /// nothing changed, so a still cursor does not look like a dead channel
+    /// to the client's stale overlay timer. Once the video carries the cursor
+    /// again the client is told to hide its own. Control thread only.
+    bool cursor_client_draws {false};
     std::chrono::steady_clock::time_point cursor_last_send {};
 
     /// Throttles the drain's state logging: first send logged, then one
@@ -1480,37 +1485,59 @@ namespace stream {
    * spinning fast while the cursor moves.
    */
   bool drain_cursor_state(session_t *session) {
+    auto &link = *session->cursor_link;
     session_t::cursor_slot_t slot;
+    bool may_draw;
     {
       auto lg = session->cursor_out.lock();
-      slot = std::move(*session->cursor_out);
-      session->cursor_out->state_dirty = false;
+      slot = *session->cursor_out;
+      // The video carries the cursor when this session's channel is gone, or
+      // when another session on the same capture needs it there.
+      may_draw = link.client_may_draw(slot.channel_live);
+      if (may_draw) {
+        session->cursor_out->state_dirty = false;
+      }
     }
 
-    // Keepalive: while the client draws the cursor, re-send the newest state
-    // once a second even when nothing changed, so a still cursor does not
-    // read as a dead channel to the client's stale-overlay timer. Once the
-    // cursor is burned back into video the keepalive stops and the client's
-    // timer hides the overlay instead.
     const auto now = std::chrono::steady_clock::now();
-    const bool keepalive = !slot.state_dirty && session->cursor_last_sent.has_value() &&
-                           !session->cursor_burned_in.load(std::memory_order_relaxed) &&
-                           now - session->cursor_last_send >= 1s;
-    const session_t::cursor_slot_t *out =
-      slot.state_dirty ? &slot : (keepalive ? &*session->cursor_last_sent : nullptr);
-    if (out == nullptr || !send_cursor_state(session, *out)) {
+    if (!may_draw) {
+      // Hide the client's cursor, or it would see two. Its stale timer does
+      // the same later, should this message get lost.
+      if (session->cursor_client_draws) {
+        slot.visible = false;
+        session->cursor_client_draws = !send_cursor_state(session, slot);
+      }
       return false;
     }
 
-    if (slot.state_dirty) {
-      session->cursor_last_sent = slot;
+    // Keepalive: re-send the newest state once a second even when nothing
+    // changed, so a still cursor does not read as a dead channel to the
+    // client's stale-overlay timer. A client that was told to hide its cursor
+    // gets the newest state right away.
+    const bool keepalive = now - session->cursor_last_send >= 1s;
+    if (!slot.state_dirty && session->cursor_client_draws && !keepalive) {
+      return false;
     }
+    if (!send_cursor_state(session, slot)) {
+      return false;
+    }
+    session->cursor_client_draws = true;
     session->cursor_last_send = now;
+
+    {
+      // The client has the cursor state now, so it draws the cursor and the
+      // video stops carrying it. Not when the channel failed or the capture
+      // moved meanwhile: the watcher burned the cursor back in.
+      auto lg = session->cursor_out.lock();
+      if (session->cursor_out->channel_live && link.burned_in.exchange(false, std::memory_order_acq_rel)) {
+        BOOST_LOG(info) << "[cursor] Cursor mode active: the client draws the host cursor"sv;
+      }
+    }
 
     if (session->cursor_log_first) {
       session->cursor_log_first = false;
       session->cursor_log_at = now;
-      BOOST_LOG(debug) << "[cursor] State -> client ("sv << out->x << ", "sv << out->y << ')';
+      BOOST_LOG(debug) << "[cursor] State -> client ("sv << slot.x << ", "sv << slot.y << ')';
     } else {
       ++session->cursor_log_count;
       if (now - session->cursor_log_at >= 1s) {
@@ -1524,40 +1551,33 @@ namespace stream {
   }
 
   /**
+   * @brief Put the cursor back into the session's video (cursor mode).
+   *
+   * Called by the watcher when its channel is gone. Under the slot lock, so
+   * the control thread cannot take the cursor out again for a state it sent
+   * just before.
+   */
+  void burn_cursor_back_in(session_t *session) {
+    auto lg = session->cursor_out.lock();
+    session->cursor_out->channel_live = false;
+    session->cursor_link->burned_in.store(true, std::memory_order_release);
+  }
+
+  /**
    * @brief Watch the driver's cursor stream and publish state for the control
    * thread to send (cursor mode, phase 3).
    *
    * Runs on its own thread and its own capture fd, so a capture stall or
    * reinit never freezes the cursor channel. The session token in the display
    * registry authorizes this fd exactly like the capture loop's.
+   *
+   * It watches the display the capture serving this session opened, which
+   * the capture records in the session's cursor link; a session that names
+   * no display shares the process capture, so its name is the only reliable
+   * one. Captures that cannot take the cursor out of the video never record
+   * one, and the cursor then stays in the video.
    */
   void cursorWatcherThread(session_t *session) {
-    // Sessions that name their display (multi-output, isolated) carry it on
-    // the session; the process-created single-display path does not write one
-    // back, so fall back to the registry's first active Hermes-KMS output.
-    std::string display_name = session->display_name;
-    if (display_name.empty()) {
-      display_name = VDISPLAY::findActiveHermesKmsDisplay();
-    }
-    if (display_name.empty()) {
-      BOOST_LOG(warning) << "[cursor] No Hermes-KMS display to watch; the cursor stays burned into video"sv;
-      return;  // cursor_burned_in stays true
-    }
-
-    int fd = VDISPLAY::hermesKmsOpenCapture(display_name);
-    if (fd < 0) {
-      BOOST_LOG(warning) << "[cursor] No Hermes-KMS cursor channel for ["sv << display_name
-                         << "]; the cursor stays burned into video"sv;
-      return;  // cursor_burned_in stays true
-    }
-    BOOST_LOG(info) << "[cursor] Watching cursor state on ["sv << display_name << ']';
-    auto fd_guard = util::fail_guard([&fd]() {
-      if (fd >= 0) {
-        ::close(fd);
-        fd = -1;
-      }
-    });
-
     // The control cipher and the ENet peer come up with the session; draining
     // starts once the session is running.
     for (auto state = session->state.load(std::memory_order_acquire);
@@ -1565,9 +1585,16 @@ namespace stream {
          state = session->state.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(20ms);
     }
-    if (session->state.load(std::memory_order_acquire) != session::state_e::RUNNING) {
-      return;  // stopped before it ran
-    }
+
+    auto &link = *session->cursor_link;
+    std::string display_name;
+    int fd = -1;
+    auto fd_guard = util::fail_guard([&fd]() {
+      if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+      }
+    });
 
     std::uint64_t last_frame_sequence = 0;
     std::uint64_t last_cursor_sequence = 0;
@@ -1579,15 +1606,51 @@ namespace stream {
     bool first_state = true;
 
     while (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+      // Follow the capture: it may not have opened its display yet, and a
+      // reinit can move it to another one.
+      if (auto captured = link.get_captured_display(); captured != display_name) {
+        if (fd >= 0) {
+          BOOST_LOG(info) << "[cursor] The capture moved from ["sv << display_name << "] to ["sv << captured
+                          << "]; the cursor goes back into video until the new channel is up"sv;
+          burn_cursor_back_in(session);
+          ::close(fd);
+          fd = -1;
+        }
+        display_name = std::move(captured);
+
+        if (!display_name.empty() && !VDISPLAY::isHermesKmsDisplay(display_name)) {
+          BOOST_LOG(warning) << "[cursor] The capture serves ["sv << display_name
+                             << "], which is not a Hermes-KMS display; the cursor stays burned into video"sv;
+        } else if (!display_name.empty()) {
+          fd = VDISPLAY::hermesKmsOpenCapture(display_name);
+          if (fd < 0) {
+            BOOST_LOG(warning) << "[cursor] No Hermes-KMS cursor channel for ["sv << display_name
+                               << "]; the cursor stays burned into video"sv;
+            return;
+          }
+          BOOST_LOG(info) << "[cursor] Watching cursor state on ["sv << display_name << ']';
+          last_frame_sequence = 0;
+          last_cursor_sequence = 0;
+          have_position = false;
+          have_visible = false;
+          first_state = true;
+        }
+      }
+
+      if (fd < 0) {
+        std::this_thread::sleep_for(50ms);
+        continue;
+      }
+
       VDISPLAY::HermesKmsUpdate update {};
       if (!VDISPLAY::hermesKmsWaitUpdate(fd, last_frame_sequence, last_cursor_sequence, 200, update)) {
         const int err = errno;
         if (err == ETIMEDOUT || err == EAGAIN || err == EINTR) {
-          continue;  // idle; re-check the session state
+          continue;  // idle; re-check the session state and the display
         }
         BOOST_LOG(warning) << "[cursor] Cursor channel failed ("sv << std::strerror(err)
                            << "); the cursor goes back into video"sv;
-        session->cursor_burned_in.store(true, std::memory_order_release);
+        burn_cursor_back_in(session);
         return;
       }
       last_frame_sequence = update.frame_sequence;
@@ -1635,14 +1698,15 @@ namespace stream {
         session->cursor_out->width = session->config.monitor.width;
         session->cursor_out->height = session->config.monitor.height;
         session->cursor_out->state_dirty = true;
+        // The first state of this channel: once the control thread sent it,
+        // the client draws the cursor and the video stops carrying it
+        // (drain_cursor_state).
+        session->cursor_out->channel_live = true;
       }
 
       if (first_state) {
         first_state = false;
-        // The client gets its first state within a control-loop tick; from
-        // then on it draws the cursor itself, and the video stops carrying it.
-        session->cursor_burned_in.store(false, std::memory_order_release);
-        BOOST_LOG(info) << "[cursor] Cursor mode active: the client draws the host cursor"sv;
+        BOOST_LOG(debug) << "[cursor] First cursor state published on ["sv << display_name << ']';
       }
     }
   }
@@ -3678,23 +3742,27 @@ namespace stream {
         session->config.monitor.display_name = "kwin:" + launch_session.kwin_wayland_socket;
       }
 
-      // Cursor mode (phase 3): the client's explicit preference for who draws
-      // the host cursor wins; a client that expressed none (Moonlight and
-      // other non-Hestia clients) falls back to the host's global default.
-      // Client mode needs the Hermes-KMS capture path — the driver exports
-      // cursor state per output — so KWin-screencast sessions and other
-      // backends keep burning the cursor into video. The session need not
-      // carry the display name (the process-created single-display path does
-      // not write one back); the watcher resolves it from the registry and
-      // falls back (cursor stays burned in) if it cannot open a channel.
-      const bool cursor_wanted = config.cursor_mode.value_or(config::video.cursor_mode);
+      // Cursor mode (phase 3): the client draws the host cursor itself only
+      // when the host allows it (cursor_mode, off by default) and the client
+      // asked for it explicitly. A client that sent no preference (Moonlight
+      // and others that cannot draw it) keeps the cursor in the video. Client
+      // mode needs the Hermes-KMS capture path, where the driver exports
+      // cursor state per output, so KWin-screencast sessions and other
+      // backends keep burning the cursor into video. Even then the cursor
+      // leaves the video only once the capture serving the session recorded
+      // the Hermes-KMS display it opened and the client was sent the cursor
+      // state; it comes back as soon as the channel fails or another session
+      // on the same capture needs it.
+      const bool client_draws_cursor = config.cursor_mode.value_or(false);
       session->cursor_mode_enabled =
-        cursor_wanted &&
+        config::video.cursor_mode && client_draws_cursor &&
         config::video.virtual_display_backend == "hermes_kms" &&
         launch_session.kwin_wayland_socket.empty();
       if (session->cursor_mode_enabled) {
-        session->config.monitor.cursor_burned_in = &session->cursor_burned_in;
+        session->config.monitor.cursor_link = session->cursor_link;
         BOOST_LOG(info) << "[cursor] Cursor mode requested; the watcher will confirm the driver channel"sv;
+      } else if (client_draws_cursor && !config::video.cursor_mode) {
+        BOOST_LOG(info) << "[cursor] The client offered to draw the cursor; cursor_mode is off on this host"sv;
       }
 
       // Adaptive bitrate: the encoding loop applies the client's

@@ -1374,8 +1374,8 @@ namespace rtsp_stream {
       // Cursor mode (phase 3): the client's preference for who draws the host
       // cursor. "1": the client draws it from cursor-state messages; "0": the
       // host burns it into the video. Absent: the client expressed no
-      // preference, so the session falls back to the host's global default.
-      // Client mode needs the Hermes-KMS capture path; the session decides.
+      // preference, and the cursor stays in the video. The session decides:
+      // client mode needs cursor_mode on the host and the Hermes-KMS path.
       if (args.contains("x-hermes-video[0].cursorMode"sv)) {
         config.cursor_mode = args.at("x-hermes-video[0].cursorMode"sv) == "1"sv;
       }
