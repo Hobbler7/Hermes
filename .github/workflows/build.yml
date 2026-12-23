@@ -355,8 +355,8 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: PunkUnity/hestia-rs
-          # Chromium repair verification from fork PR #21.
-          ref: 913faac7d6af2c1fd8f52b61d0fac3073e114432
+          # Chromium repair verification from fork PR #21, with its timing fix.
+          ref: 9a026abd6ab4cad2e169cff710857361a9b88fbd
           path: .ci-cache/hestia-browser-repair-probe
           persist-credentials: false
 
