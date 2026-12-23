@@ -110,6 +110,10 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   pool.
 - Re-encoded frames hold the pipeline latency reading instead of
   reporting 0, and the tray app refuses to start a second instance.
+- Hermes no longer crashes (SIGSEGV) when a client quits a session on an
+  EVDI virtual display whose removal takes the compositor more than a second:
+  the EVDI event pump kept using the display's handle after it was closed
+  ([#249](https://github.com/Open-Pantheon/Hermes/issues/249)).
 
 ### Changed
 - The install script always uses the latest Hermes-KMS release instead of a fixed
