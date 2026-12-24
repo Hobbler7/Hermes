@@ -51,8 +51,10 @@
 #include "crypto.h"
 #include "media_probe.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "globals.h"
+#include "hdr_notice.h"
 #include "http_listener.h"
 #include "httpcommon.h"
 #include "log_redaction.h"
@@ -2217,7 +2219,7 @@ namespace confighttp {
         send_hestia_error(response, SimpleWeb::StatusCode::client_error_bad_request, "unsupported_codec", "PyroWave is not enabled or unavailable on this host");
         return;
       }
-      if (stream["codec"] == "pyrowave" && stream["hdr_mode"] != "sdr") {
+      if (stream["codec"] == "pyrowave" && stream["hdr_mode"] != "sdr" && !video::pyrowave_ten_bit_available()) {
         send_hestia_error(response, SimpleWeb::StatusCode::client_error_bad_request, "unsupported_codec_mode", "PyroWave currently supports SDR streams only");
         return;
       }
@@ -2243,11 +2245,25 @@ namespace confighttp {
                        << " client_version=" << input["client"]["version"]
                        << " client_platform=" << input["client"]["platform"];
 
-      const auto applied = nvhttp::describe_applied_settings(
+      auto applied = nvhttp::describe_applied_settings(
         app["id"].get<std::string>(),
         virtual_display["enabled"].get<bool>(),
-        stream["scale_factor"].get<int>()
+        stream["scale_factor"].get<int>(),
+        stream["hdr_mode"] == "hdr"
       );
+      bool hdr = stream["hdr_mode"] == "hdr";
+      hdr_notice::request_t sdr;
+      const auto running = proc::proc.running_app(app["id"].get<std::string>(), client->uuid);
+      if (hdr && applied.is_object() && !applied["hdr"].value("effective", true)) {
+        sdr.app_is_sdr = applied["hdr"].value("source", std::string {}) == "app_forced";
+        sdr.sdr_desktop = !sdr.app_is_sdr;
+      }
+      if (hdr && running) {
+        sdr.sdr_desktop = running->sdr_desktop;
+        sdr.started_in_sdr = running->started_in_sdr;
+        sdr.own_session = running->isolated;
+      }
+      hdr = hdr && !hdr_notice::stream_is_sdr(sdr);
       // What the launch will actually do: an app can force the virtual display
       // on or off, and an isolated app runs on a display of its own rather
       // than the Plasma desktop.
@@ -2261,22 +2277,44 @@ namespace confighttp {
       // With no monitor lit, the launch makes a virtual display on the desktop
       // even when nothing asked for one (see "No monitor is lit on this host"
       // in process.cpp), so the stream is that display.
-      if (!desktop_virtual_display && !isolated && stream["hdr_mode"] == "hdr") {
+      if (!desktop_virtual_display && !isolated && hdr) {
         const bool monitor_lit = video::display_present();
         BOOST_LOG(info) << "[HestiaAPI] HDR prepare without a virtual display: a monitor is "sv
                         << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch makes a virtual display."sv);
         desktop_virtual_display = !monitor_lit;
       }
       auto notices = plasma_hdr_notices(
-        desktop_virtual_display, stream["hdr_mode"] == "hdr", app["launch_mode"].get<std::string>()
+        desktop_virtual_display, hdr, app["launch_mode"].get<std::string>()
       );
+      if (hdr) {
+        // A running app stays on the display it has, unless each client gets
+        // its own. Inside a Gamescope session Hermes makes none.
+        const bool own_display = config::video.virtual_display_backend == "hermes_kms" && config::video.hermes_kms_multi_output;
+        const bool on_virtual_display = running && (running->virtual_display || running->isolated || !own_display) ?
+                                          running->virtual_display :
+                                          desktop_virtual_display && platf::detect_session_environment().kind != platf::session_environment_e::gamescope_session;
+        if (on_virtual_display) {
+          const auto display = VDISPLAY::sdrVirtualDisplay();
+          sdr.evdi_display = display == VDISPLAY::sdr_display_e::evdi;
+          sdr.hyprland_display = display == VDISPLAY::sdr_display_e::hyprland;
+        }
+        hdr = !hdr_notice::stream_is_sdr(sdr);
+      }
+      if (stream["hdr_mode"] == "hdr" && applied.is_object()) {
+        applied["hdr"]["effective"] = hdr;
+        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : sdr.evdi_display || sdr.hyprland_display ? "display_backend" : "isolated_session";
+      }
+      if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
+        BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.emplace_back(notice);
+      }
       if (config::video.encoder == "vulkan") {
         const auto status = video::get_encoder_status();
         if (status.probed && status.encoder != "vulkan") {
           const auto notice = "Vulkan Video has not passed the encoder probe. Launch requires a working Vulkan encoder."s;
           BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
           notices.push_back(std::move(notice));
-        } else if (status.encoder == "vulkan" && stream["hdr_mode"] == "hdr" &&
+        } else if (status.encoder == "vulkan" && hdr &&
                    (config::video.hevc_hdr10plus || config::video.hevc_dolby_vision)) {
           const auto notice = "Vulkan (beta) supports HDR10. HDR10+ and Dolby Vision require the VA-API encoder."s;
           BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
@@ -2293,10 +2331,10 @@ namespace confighttp {
           {"width", stream["requested_width"]},
           {"height", stream["requested_height"]},
           {"fps", stream["requested_fps"]},
-          {"hdr", stream["hdr_mode"] == "hdr"},
+          {"hdr", hdr},
           {"kscreen_enabled", false},
         }},
-        {"settings", applied},
+        {"settings", std::move(applied)},
         {"warnings", {"Prepared settings will be applied when the normal stream launches."}},
         {"notices", std::move(notices)},
       };
@@ -4905,6 +4943,7 @@ fi')CLIP";
           return;
         BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
         BOOST_LOG(fatal) << "Another host is most likely already bound to it. Hermes, Apollo and Sunshine all use this port, so only one of them can run at a time."sv;
+        lifetime::mark_failed();
         shutdown_event->raise(true);
         return;
       }

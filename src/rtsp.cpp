@@ -26,6 +26,7 @@ extern "C" {
 // local includes
 #include "client_mic_router.h"
 #include "config.h"
+#include "entry_handler.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
@@ -33,6 +34,7 @@ extern "C" {
 #include "nvhttp.h"
 #include "platform/linux/session_audio.h"
 #include "process.h"
+#include "pyrowave_ten_bit.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
@@ -69,6 +71,11 @@ namespace rtsp_stream {
     return session.game_hdr_mapping && !session.input_only && supports_kms_hevc_hdr(session);
   }
 #endif
+
+  static bool can_request_ten_bit_pyrowave(const launch_session_t &session) {
+    // A client that asked for HDR may have no 8-bit format to fall back to.
+    return (session.enable_hdr || session.force_sdr) && video::pyrowave_ten_bit_available();
+  }
 
   /// The source the client's microphone may play into; empty for none.
   static std::string mic_source(const launch_session_t &session) {
@@ -1139,6 +1146,9 @@ namespace rtsp_stream {
 
     if (config::video.pyrowave && video::pyrowave_available()) {
       ss << "a=rtpmap:98 PYROWAVE/90000"sv << std::endl;
+      if (can_request_ten_bit_pyrowave(session)) {
+        ss << "a=x-hermes-video[0].pyrowave10:1"sv << std::endl;
+      }
     }
 
     if (!session.surround_params.empty()) {
@@ -1302,6 +1312,7 @@ namespace rtsp_stream {
     args.try_emplace("x-hermes-video[0].hdr10plus"sv, "0"sv);
     args.try_emplace("x-hermes-video[0].av1Hdr10Plus"sv, "0"sv);
     args.try_emplace("x-hermes-video[0].dolbyVision81"sv, "0"sv);
+    args.try_emplace("x-hermes-video[0].pyrowave10"sv, "0"sv);
     // x-hermes-video[0].cursorMode is intentionally NOT defaulted here: its
     // presence is the client's expressed preference, its absence means "no
     // preference" (see the tri-state parse below).
@@ -1544,7 +1555,9 @@ namespace rtsp_stream {
     }
 
     if (config.monitor.videoFormat == video::PYROWAVE_VIDEO_FORMAT &&
-        (config.monitor.dynamicRange != 0 || config.monitor.chromaSamplingType != 0)) {
+        (config.monitor.dynamicRange != 0 || config.monitor.chromaSamplingType != 0) &&
+        !(can_request_ten_bit_pyrowave(session) &&
+          video::pyrowave_ten_bit::requested(config.monitor.dynamicRange, config.monitor.chromaSamplingType, config.monitor.encoderCscMode, args.at("x-hermes-video[0].pyrowave10"sv)))) {
       BOOST_LOG(warning) << "PyroWave currently supports only 8-bit YUV 4:2:0 streams"sv;
 
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
@@ -1648,6 +1661,7 @@ namespace rtsp_stream {
     boost::system::error_code ec;
     if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
       BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
+      lifetime::mark_failed();
       shutdown_event->raise(true);
 
       return;

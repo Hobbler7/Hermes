@@ -44,6 +44,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_base.h"
 #include "platform/common.h"
+#include "pyrowave_ten_bit.h"
 #include "sync.h"
 #include "video.h"
 #include "video_encoder_retry.h"
@@ -381,7 +382,8 @@ namespace video {
       pyrowave_device pyrowave_device_handle,
       bool owns_device,
       pyrowave_encoder pyrowave_encoder_handle,
-      size_t maximum_frame_bytes
+      size_t maximum_frame_bytes,
+      uint8_t colour_tag
     ):
         device {std::move(encode_device)},
         gpu {gpu},
@@ -389,6 +391,7 @@ namespace video {
         owns_device {owns_device},
         pyrowave_encoder_handle {pyrowave_encoder_handle},
         maximum_frame_bytes {maximum_frame_bytes},
+        colour_tag {colour_tag},
         bitstream(maximum_frame_bytes) {
     }
 
@@ -426,6 +429,8 @@ namespace video {
     bool owns_device {};
     pyrowave_encoder pyrowave_encoder_handle {};
     size_t maximum_frame_bytes {};
+    /// A display that changes its colours gets a new session.
+    uint8_t colour_tag {};
     /// Reused every frame; only the bytes a frame actually used are copied out.
     std::vector<uint8_t> bitstream;
   };
@@ -439,50 +444,58 @@ namespace video {
     return std::min(raw_frame_bytes, std::max<std::size_t>(16u * 1024u, bitrate_frame_bytes));
   }
 
+#ifdef HAVE_PYROWAVE
+  static bool pyrowave_api_compatible() {
+    uint32_t major = 0;
+    uint32_t minor = 0;
+    uint32_t patch = 0;
+    pyrowave_get_api_version(&major, &minor, &patch);
+    // Every 0.x release shares the soname, yet 0.x promises no ABI
+    // stability, so until 1.0 only the minor version Hermes was built
+    // against is safe to call into.
+    const bool compatible = major == PYROWAVE_API_VERSION_MAJOR &&
+                            (major == 0 ? minor == PYROWAVE_API_VERSION_MINOR : minor >= PYROWAVE_API_VERSION_MINOR);
+    if (!compatible) {
+      BOOST_LOG(error) << "Incompatible PyroWave API "sv
+                       << major << '.' << minor << '.' << patch
+                       << " (need "sv << PYROWAVE_API_VERSION_MAJOR << '.'
+                       << PYROWAVE_API_VERSION_MINOR << ".x)"sv;
+    }
+    return compatible;
+  }
+
+  // Whether a PyroWave session captures into system memory. Other threads read
+  // it while an encoder probe runs, so it only changes once that has settled.
+  static std::atomic<bool> pyrowave_captures_to_memory {true};
+#endif
+
   bool pyrowave_available() {
 #ifdef HAVE_PYROWAVE
-    static std::once_flag probe_once;
-    static bool available = false;
-    std::call_once(probe_once, []() {
-      uint32_t major = 0;
-      uint32_t minor = 0;
-      uint32_t patch = 0;
-      pyrowave_get_api_version(&major, &minor, &patch);
-      // Every 0.x release shares the soname, yet 0.x promises no ABI
-      // stability, so until 1.0 only the minor version Hermes was built
-      // against is safe to call into.
-      const bool compatible = major == PYROWAVE_API_VERSION_MAJOR &&
-                              (major == 0 ? minor == PYROWAVE_API_VERSION_MINOR : minor >= PYROWAVE_API_VERSION_MINOR);
-      if (!compatible) {
-        BOOST_LOG(error) << "Incompatible PyroWave API "sv
-                         << major << '.' << minor << '.' << patch
-                         << " (need "sv << PYROWAVE_API_VERSION_MAJOR << '.'
-                         << PYROWAVE_API_VERSION_MINOR << ".x)"sv;
-        return;
-      }
-
-      pyrowave_device device {};
-      if (!pyrowave_succeeded(pyrowave_create_default_device(&device), "Vulkan device probe"sv)) {
-        return;
-      }
-      auto cleanup_device = util::fail_guard([device]() {
-        pyrowave_device_destroy(device);
-      });
-      // A Vulkan device alone does not imply encoder support (for example,
-      // subgroup requirements can reject an otherwise usable Vulkan driver).
-      pyrowave_encoder_create_info probe_info {};
-      probe_info.device = device;
-      probe_info.width = 64;
-      probe_info.height = 64;
-      probe_info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
-      pyrowave_encoder encoder {};
-      if (!pyrowave_succeeded(pyrowave_encoder_create(&probe_info, &encoder), "Vulkan encoder probe"sv)) {
-        return;
-      }
-      pyrowave_encoder_destroy(encoder);
-      available = true;
-    });
+    static const bool compatible = pyrowave_api_compatible();
+    if (!compatible) {
+      return false;
+    }
+    if (pyrowave_captures_to_memory) {
+      static const bool available = pyrowave::probe(true);
+      return available;
+    }
+    static const bool available = pyrowave::probe(false);
     return available;
+#else
+    return false;
+#endif
+  }
+
+  bool pyrowave_ten_bit_available() {
+#ifdef HAVE_PYROWAVE
+    return pyrowave_ten_bit::offered(std::getenv(pyrowave_ten_bit::SWITCH), config::video.pyrowave, active_hevc_mode, active_av1_mode, []() {
+      static const bool passed = []() {
+        const bool works = pyrowave_available() && pyrowave::probe_ten_bit();
+        BOOST_LOG(info) << pyrowave_ten_bit::SWITCH << " is set. 10-bit PyroWave: "sv << (works ? "offered"sv : "not possible on this GPU"sv);
+        return works;
+      }();
+      return passed;
+    });
 #else
     return false;
 #endif
@@ -2170,6 +2183,8 @@ namespace video {
       return -1;
     }
 
+    pyrowave_ten_bit::tag_frame({session.bitstream.data(), encoded_size}, session.colour_tag);
+
     // Every PyroWave frame is intra, so every frame is a key frame.
     auto packet = std::make_unique<packet_raw_generic>(
       std::vector<uint8_t>(session.bitstream.begin(), session.bitstream.begin() + static_cast<std::ptrdiff_t>(encoded_size)),
@@ -2283,10 +2298,6 @@ namespace video {
     if (vulkan_encoder && !config.encoder_probe) {
       if (!encode_device->vulkan_dma_buf_input) {
         BOOST_LOG(error) << "Live Vulkan Video requires a supported GPU DMA-BUF input."sv;
-        return nullptr;
-      }
-      if (disp->is_hdr() && !colorspace_is_hdr(colorspace)) {
-        BOOST_LOG(error) << "Vulkan Video needs an SDR scanout for an SDR stream."sv;
         return nullptr;
       }
       if (colorspace_is_hdr(colorspace) && !supports_vulkan_hdr_input(encode_device->host_input_format)) {
@@ -2790,8 +2801,8 @@ namespace video {
     int height,
     std::unique_ptr<platf::avcodec_encode_device_t> encode_device
   ) {
-    if (!pyrowave_available() || config.dynamicRange || config.chromaSamplingType != 0 || config.width <= 0 || config.height <= 0 || (config.width & 1) || (config.height & 1)) {
-      BOOST_LOG(error) << "PyroWave requires even dimensions and 8-bit YUV 4:2:0 input"sv;
+    if (!pyrowave_available() || config.chromaSamplingType != 0 || config.width <= 0 || config.height <= 0 || (config.width & 1) || (config.height & 1)) {
+      BOOST_LOG(error) << "PyroWave requires even dimensions and YUV 4:2:0 input"sv;
       return nullptr;
     }
 
@@ -2801,7 +2812,7 @@ namespace video {
     if (!frame) {
       return nullptr;
     }
-    frame->format = AV_PIX_FMT_YUV420P;
+    frame->format = config.dynamicRange ? AV_PIX_FMT_P010 : AV_PIX_FMT_YUV420P;
     frame->width = config.width;
     frame->height = config.height;
     frame->color_range = avcodec_colorspace.range;
@@ -2816,6 +2827,9 @@ namespace video {
     if (gpu) {
       // The frame only carries the output size; the planes are the device's.
       conversion_device = std::move(encode_device);
+    } else if (config.dynamicRange) {
+      BOOST_LOG(error) << "PyroWave has no 10-bit conversion on the CPU"sv;
+      return nullptr;
     } else if (!encode_device->data) {
       auto software_device = std::make_unique<avcodec_software_encode_device_t>();
       if (software_device->init(width, height, frame.get(), AV_PIX_FMT_YUV420P, false)) {
@@ -2842,13 +2856,12 @@ namespace video {
       pyrowave_device_handle = gpu.device->device();
     }
     if (!pyrowave_device_handle) {
-      if (!pyrowave_succeeded(pyrowave_create_default_device(&pyrowave_device_handle), "device creation"sv)) {
+      pyrowave_device_handle = pyrowave::open_encoder_device(config.width, config.height);
+      if (!pyrowave_device_handle) {
+        BOOST_LOG(error) << "No GPU can encode PyroWave at "sv << config.width << 'x' << config.height;
         return nullptr;
       }
       owns_device = true;
-      // The game renders in another process; async compute keeps the encode
-      // from queueing behind its graphics work.
-      pyrowave_device_set_queue_type(pyrowave_device_handle, VK_QUEUE_COMPUTE_BIT);
     }
 
     pyrowave_encoder_create_info encoder_info {};
@@ -2874,7 +2887,8 @@ namespace video {
       pyrowave_device_handle,
       owns_device,
       pyrowave_encoder_handle,
-      maximum_frame_bytes
+      maximum_frame_bytes,
+      pyrowave_ten_bit::colour_tag(colorspace).value_or(0)
     );
   }
 #endif
@@ -3243,10 +3257,53 @@ namespace video {
     };
   }
 
+#ifdef HAVE_PYROWAVE
+  /** Whether @p device can carry this 10-bit PyroWave stream; logs why not. */
+  static bool takes_ten_bit_pyrowave(platf::encode_device_t *device, const config_t &config, const sunshine_colorspace_t &colorspace) {
+    if (!pyrowave_ten_bit::colour_tag(colorspace)) {
+      BOOST_LOG(error) << "Refusing 10-bit PyroWave: it needs limited range, and Rec. 709 or HDR10 colours"sv;
+      return false;
+    }
+    auto *gpu = dynamic_cast<pyrowave::gpu_encode_device_t *>(device);
+    if (!gpu) {
+      BOOST_LOG(error) << "Refusing 10-bit PyroWave: the frames of this capture cannot be converted on the GPU, and there is no 10-bit conversion on the CPU"sv;
+      return false;
+    }
+    if (!gpu->can_encode_ten_bit(config.width, config.height)) {
+      BOOST_LOG(error) << "Refusing 10-bit PyroWave: this GPU cannot encode it at "sv << config.width << 'x' << config.height;
+      return false;
+    }
+    return true;
+  }
+#endif
+
+  /**
+   * An SDR client can meet a PQ capture: a physical monitor in HDR mode, or a
+   * shared display that another client set to HDR. Each client has its own
+   * encode device, so each gets the picture it asked for.
+   */
+  static void tone_map_for_sdr_client(platf::display_t &disp, platf::encode_device_t &device, const config_t &config) {
+    SS_HDR_METADATA metadata {};
+    const bool known = disp.get_hdr_metadata(metadata);
+    const auto peak = sdr_tone_map_peak(known ? metadata.maxDisplayLuminance : 0, known ? metadata.maxContentLightLevel : 0);
+    const bool converts = device.enable_sdr_tone_map(peak);
+    if (config.encoder_probe) {
+      return;
+    }
+    if (converts) {
+      BOOST_LOG(info) << "Tone mapping the HDR display ("sv << peak << " nits) to SDR for this client"sv;
+    } else {
+      BOOST_LOG(warning) << "The display is in HDR, the client asked for SDR and this encoder cannot convert it: "
+                            "colours will look washed out. "sv
+                         << (config.force_sdr ? "Turn HDR off on the host's display."sv : "Turn HDR on in the client, or off on the host."sv);
+    }
+  }
+
   std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config) {
     std::unique_ptr<platf::encode_device_t> result;
 
-    auto colorspace = colorspace_from_client_config(config, disp.is_hdr());
+    const bool display_hdr = disp.is_hdr();
+    auto colorspace = colorspace_from_client_config(config, display_hdr);
 
     platf::pix_fmt_e pix_fmt;
     if (config.chromaSamplingType == 1) {
@@ -3289,6 +3346,12 @@ namespace video {
       // RAM; one into system memory converts on the GPU when it can and on the
       // CPU otherwise.
       result = disp.make_pyrowave_encode_device();
+#ifdef HAVE_PYROWAVE
+      // Here and not when the encoder starts, which would be tried again.
+      if (colorspace.bit_depth == 10 && !takes_ten_bit_pyrowave(result.get(), config, colorspace)) {
+        return nullptr;
+      }
+#endif
       if (!result && encoder.platform_formats->dev_type == platf::mem_type_e::system) {
         result = disp.make_avcodec_encode_device(platf::pix_fmt_e::yuv420p);
       }
@@ -3303,6 +3366,10 @@ namespace video {
 
     if (result) {
       result->colorspace = colorspace;
+      // Before the encoder's frame is set, which decides the textures.
+      if (needs_sdr_tone_map(display_hdr, colorspace)) {
+        tone_map_for_sdr_client(disp, *result, config);
+      }
     }
 
     return result;
@@ -4302,8 +4369,8 @@ namespace video {
     result.capture = label;
 
     // First open a probe-only display to learn the effective output mode;
-    // virtual displays may legitimately fall back to SDR despite an HDR request,
-    // and standard Moonlight clients do not pass hdrMode on HTTP /launch.
+    // virtual displays may legitimately fall back to SDR despite an HDR request.
+    // An SDR request is checked in SDR on an HDR output too, tone-mapped.
     config_t config = stream;
     config.width = 1920;
     config.height = 1080;
@@ -4325,8 +4392,7 @@ namespace video {
     }
 
     const bool display_hdr = disp->is_hdr();
-    const bool requires_hdr = disp->requires_hdr_for_hdr_output();
-    const bool validate_hdr = stream.dynamicRange || (display_hdr && requires_hdr);
+    const bool validate_hdr = stream.dynamicRange;
     if (validate_hdr) {
       const auto mode = choose_capture_readiness_mode(
         true, display_hdr,
@@ -4349,8 +4415,10 @@ namespace video {
     disp.reset();
     disp = platf::display(encoder.platform_formats->dev_type, name, config);
     if (!disp) {
-      failure = "Capture could not open " + label +
-                (validate_hdr && display_hdr ? " in HDR mode" : "");
+      failure = display_hdr && !validate_hdr ?
+                  "The display is in HDR and encoder [" + std::string {encoder.name} +
+                    "] cannot stream it in SDR. Turn HDR on in the client, or off on the host" :
+                  "Capture could not open " + label + (display_hdr ? " in HDR mode" : "");
       return capture_readiness_status_e::failed;
     }
     if (disp->is_hdr() != display_hdr) {
@@ -4385,9 +4453,10 @@ namespace video {
       bool frame_not_ready = false;
       config.videoFormat = preferred_format;
       readiness = check_capture_frame(*disp, encoder, config, frame, stream.dynamicRange, label, failure, result, frame_not_ready);
-      if (!frame_not_ready && &encoder == &vulkan && readiness == capture_readiness_status_e::failed) {
+      if (!frame_not_ready && readiness == capture_readiness_status_e::failed) {
         // The requested display mode can exceed an individual codec's usable
-        // limits even when the adapter passed the general codec probe. Try the
+        // limits (H.264 often stops at 4096 pixels) even when the adapter
+        // passed the general codec probe. Try the
         // other advertised codecs at the same color depth on this scanout.
         for (const auto format : {1, 2}) {
           const auto &codec = format == 1 ? encoder.hevc : encoder.av1;
@@ -4639,6 +4708,10 @@ namespace video {
         break;
       });
     }
+
+#ifdef HAVE_PYROWAVE
+    pyrowave_captures_to_memory = pyrowave_capture_encoder() == &software;
+#endif
 
     if (chosen_encoder == nullptr) {
       const auto output_name {display_device::map_output_name(config::video.output_name)};

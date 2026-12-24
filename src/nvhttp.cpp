@@ -29,6 +29,7 @@
 #include "config.h"
 #include "device_name.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "globals.h"
 #include "http_listener.h"
@@ -102,7 +103,7 @@ namespace nvhttp {
     }
   }  // namespace
 
-  nlohmann::json describe_applied_settings(const std::string &app_id, bool virtual_display, int scale_factor) {
+  nlohmann::json describe_applied_settings(const std::string &app_id, bool virtual_display, int scale_factor, bool hdr) {
     const auto apps = proc::proc.get_apps();
     const auto app = std::find_if(apps.begin(), apps.end(), [&](const proc::ctx_t &candidate) {
       return candidate.id == app_id;
@@ -121,8 +122,11 @@ namespace nvhttp {
     bool display_effective = display.use;
     std::string display_source = source_name(display.source);
     // An isolated app runs on a display of its own whatever was asked.
-    if (proc::resolve_session_route(*app, experimental_isolated_sessions_enabled(), display.use,
-                                    config::video.isolation_method) != proc::session_route_e::shared) {
+    const auto route = proc::resolve_session_route(*app, experimental_isolated_sessions_enabled(), display.use,
+                                                   config::video.isolation_method);
+    const bool sdr_desktop = route == proc::session_route_e::isolated_desktop &&
+                             !(config::video.hermes_kms_detached_drm && config::video.hermes_kms_session_compositor == "plasma");
+    if (route != proc::session_route_e::shared) {
       display_effective = true;
       display_source = "isolated_session";
     }
@@ -138,6 +142,11 @@ namespace nvhttp {
         {"requested", scale_factor},
         {"effective", scale.percent},
         {"source", source_name(scale.source)},
+      }},
+      {"hdr", {
+        {"requested", hdr},
+        {"effective", hdr && app->hdr != "off" && !sdr_desktop},
+        {"source", app->hdr == "off" ? "app_forced" : sdr_desktop ? "private_desktop" : "client"},
       }},
     };
   }
@@ -765,6 +774,12 @@ namespace nvhttp {
     return true;
   }
 
+  /// The frame rate of a display mode in thousandths, from "60", "59.94" or "59940".
+  static int parse_mode_fps(const std::string &text) {
+    const auto fps = atof(text.c_str());
+    return (int) (fps < 1000 ? fps * 1000 : fps);
+  }
+
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
@@ -820,11 +835,7 @@ namespace nvhttp {
         launch_session->height = atoi(segment.c_str());
       }
       if (x == 2) {
-        auto fps = atof(segment.c_str());
-        if (fps < 1000) {
-          fps *= 1000;
-        };
-        launch_session->fps = (int)fps;
+        launch_session->fps = parse_mode_fps(segment);
         break;
       }
       x++;
@@ -835,6 +846,17 @@ namespace nvhttp {
       launch_session->width = 1920;
       launch_session->height = 1080;
       launch_session->fps = 60000; // 60fps * 1000 denominator
+    } else if (launch_session->fps <= 0) {
+      // "1920x1080" also ends with x == 2, but leaves the frame rate unset.
+      // An override without one keeps the rate the client asked for.
+      const auto client_mode = get_arg(args, "mode", "");
+      if (const auto last = client_mode.rfind('x'); last != std::string::npos && client_mode.find('x') != last) {
+        launch_session->fps = parse_mode_fps(client_mode.substr(last + 1));
+      }
+      if (launch_session->fps <= 0) {
+        launch_session->fps = 60000;
+      }
+      BOOST_LOG(warning) << "The display mode has no valid frame rate, using "sv << launch_session->fps / 1000.0 << " fps"sv;
     }
 
     launch_session->device_name = named_cert_p->name.empty() ? "HermesDisplay"s : named_cert_p->name;
@@ -1571,6 +1593,9 @@ namespace nvhttp {
       tree.put("root.VirtualDisplayCapable", true);
       tree.put("root.HermesHevcHdr10Plus", std::string {video::hevc_hdr10plus_status()});
       tree.put("root.HermesAv1Hdr10Plus", std::string {video::av1_hdr10plus_status()});
+      if (video::pyrowave_ten_bit_available()) {
+        tree.put("root.HermesPyroWaveHdr10", "1");
+      }
       if (!!(named_cert_p->perm & PERM::_all_actions)) {
         tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK);
       } else {
@@ -1760,7 +1785,7 @@ namespace nvhttp {
 
         pt::ptree app_node;
 
-        app_node.put("IsHdrSupported"s, video::active_hevc_mode == 3 ? 1 : 0);
+        app_node.put("IsHdrSupported"s, video::active_hevc_mode == 3 && app.hdr != "off" ? 1 : 0);
         app_node.put("AppTitle"s, app_name);
         app_node.put("UUID", app.uuid);
         app_node.put("IDX", app.idx);
@@ -2024,6 +2049,9 @@ namespace nvhttp {
                       << ": " << launch_session->width << 'x' << launch_session->height
                       << '@' << hestia_prepare->fps << "Hz virtual_display=" << launch_session->virtual_display
                       << " launch_mode=" << launch_session->launch_mode;
+    }
+    if (requested_app) {
+      proc::apply_hdr_setting(*requested_app, *launch_session);
     }
 
     auto session_route = proc::session_route_e::shared;
@@ -2410,6 +2438,9 @@ namespace nvhttp {
     const auto current_app = std::ranges::find(apps, std::to_string(current_appid), &proc::ctx_t::id);
     launch_session->dolby_vision_game = current_app != apps.end() && current_app->dolby_vision_game;
     launch_session->game_hdr_mapping = current_app != apps.end() && current_app->game_hdr_mapping;
+    if (!isolated_resume && current_app != apps.end()) {
+      proc::apply_hdr_setting(*current_app, *launch_session);
+    }
 
     if ((!isolated_resume && !proc::proc.allow_client_commands) ||
         !named_cert_p->allow_client_commands) {
@@ -2958,6 +2989,7 @@ namespace nvhttp {
 
         BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_http << ", "sv << port_https << "]: "sv << err.what();
         BOOST_LOG(fatal) << "Another host is most likely already bound to them. Hermes, Apollo and Sunshine all use these ports, so only one of them can run at a time."sv;
+        lifetime::mark_failed();
         shutdown_event->raise(true);
         return;
       }

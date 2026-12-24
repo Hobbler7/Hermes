@@ -84,6 +84,14 @@ namespace video {
     bool hevc_dolby_vision {false};
     // Peak HDR luminance reported by the client for host game tone mapping.
     std::uint16_t game_hdr_peak_nits {};
+    // The app is set to SDR: no HDR, whatever the client and the display say.
+    bool force_sdr {false};
+
+    /// The client takes HDR when the display has it.
+    bool accepts_hdr() const {
+      return dynamicRange > 0 && !force_sdr;
+    }
+
     // Largest encoded frame, in bytes, that still fits the wire protocol's FEC
     // blocks (four of at most 255 shards) at the configured FEC percentage.
     // Computed by the video thread from the negotiated packet size; 0 means no
@@ -325,8 +333,13 @@ namespace video {
   extern encoder_t software;
 
   // True only when this build has a compatible PyroWave C API and a usable
-  // Vulkan device. The probe is cached for the process lifetime.
+  // Vulkan device for the capture a session would use. Probed once per kind
+  // of capture and process.
   bool pyrowave_available();
+
+  /// Whether to offer and accept 10-bit PyroWave: off without the developer
+  /// switch, see pyrowave_ten_bit.h. The GPU is probed once, and only then.
+  bool pyrowave_ten_bit_available();
 
   /**
    * @brief The most bytes one PyroWave frame may take.
@@ -467,6 +480,9 @@ namespace video {
   );
 
   bool validate_encoder(encoder_t &encoder, bool expect_failure);
+
+  /// The device that turns this display's frames into what the client asked for.
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config);
 
   /**
    * @brief Whether the host has a display to capture without creating one.
